@@ -242,7 +242,7 @@ export default function TestTaking() {
   }, [setAnswer]);
 
   const submitSection = useCallback(async () => {
-    if (!testSessionId || submittingRef.current) return;
+    if (!testSessionId || submittingRef.current || pendingSection) return;
     submittingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
@@ -258,7 +258,20 @@ export default function TestTaking() {
         setPendingSection(nextData);
         return;
       } else {
-        const res = await studentApi.submitTest(testSessionId, getAllAnswers());
+        const payload = getAllAnswers();
+        let res;
+        const retryDelays = [1500, 3000, 6000];
+        for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+          try {
+            res = await studentApi.submitTest(testSessionId, payload);
+            break;
+          } catch (submitErr: unknown) {
+            const st = (submitErr as { response?: { status?: number } })?.response?.status;
+            const isRetryable = !st || st === 429 || st >= 500;
+            if (!isRetryable || attempt === retryDelays.length) throw submitErr;
+            await new Promise(r => setTimeout(r, retryDelays[attempt]));
+          }
+        }
         dirtyRef.current = false;
         try {
           sessionStorage.removeItem(SS_PIN);
@@ -289,15 +302,20 @@ export default function TestTaking() {
         navigate('/student/results', { replace: true });
         return;
       }
+      const noResponse = !(err as { response?: unknown })?.response;
       const msg = isTimeout
         ? 'Server vaqt tugadi. Qaytadan urinib ko\'ring.'
-        : serverMsg || 'Xatolik yuz berdi. Iltimos, qaytadan urinib ko\'ring.';
+        : serverMsg
+          ? serverMsg
+          : noResponse
+            ? 'Internet aloqasi uzildi. Javoblaringiz saqlangan — aloqa tiklangach qayta yuboring.'
+            : `Server xatosi (${statusCode || 'noma\'lum'}). Javoblaringiz saqlangan — iltimos, qayta yuboring.`;
       setSubmitError(msg);
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
-  }, [testSessionId, currentSection, sections, getAllAnswers, completeTest, navigate]);
+  }, [testSessionId, pendingSection, currentSection, sections, getAllAnswers, completeTest, navigate]);
 
   // Handle expulsion on 3rd strike
   const handleExpulsion = useCallback(async () => {
@@ -553,6 +571,7 @@ export default function TestTaking() {
             </button>
 
             <Timer
+              key={currentSection.sectionOrder}
               deadline={currentSection.deadline}
               onExpire={submitSection}
               serverTime={serverTime}
