@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import Loading from '../Common/Loading';
 import TestJoin from './TestJoin';
 import Modal from '../Common/Modal';
+import { reloadIfNewVersion, SS_PENDING_PIN } from '../../utils/versionCheck';
 
 interface RecentResult {
   id: string; totalScore: number; vocabScore: number | null;
@@ -27,9 +28,16 @@ export default function StudentDashboard() {
   const { user } = useAuth();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [showJoin, setShowJoin] = useState(false);
+  const [showJoin, setShowJoin] = useState(() => {
+    try {
+      return Boolean(sessionStorage.getItem(SS_PENDING_PIN));
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
+    void reloadIfNewVersion();
     studentApi.getDashboard().then(res => setData(res.data.data)).finally(() => setLoading(false));
   }, []);
 

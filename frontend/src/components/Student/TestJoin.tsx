@@ -3,11 +3,21 @@ import { useNavigate } from 'react-router-dom';
 import { studentApi } from '../../services/api';
 import { useTest } from '../../context/TestContext';
 import { SS_PIN, SS_ANSWERS, SS_RULES_ACCEPTED } from '../../context/TestContext';
+import { reloadIfNewVersion, SS_PENDING_PIN } from '../../utils/versionCheck';
 
 interface Props { onClose: () => void; }
 
 export default function TestJoin({ onClose }: Props) {
-  const [digits, setDigits] = useState(['', '', '', '']);
+  const [digits, setDigits] = useState<string[]>(() => {
+    try {
+      const pending = sessionStorage.getItem(SS_PENDING_PIN);
+      if (pending && /^\d{4}$/.test(pending)) {
+        sessionStorage.removeItem(SS_PENDING_PIN);
+        return pending.split('');
+      }
+    } catch {}
+    return ['', '', '', ''];
+  });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const { initTest } = useTest();
@@ -39,6 +49,10 @@ export default function TestJoin({ onClose }: Props) {
     if (pin.length !== 4) { setError('Please enter all 4 digits'); return; }
     setError(''); setLoading(true);
     try {
+      // Ensure student never enters an exam on stale JS from an idle browser tab
+      const reloading = await reloadIfNewVersion(pin);
+      if (reloading) return;
+
       const res = await studentApi.joinTest(pin);
       const data = res.data.data;
       if (data?.autoSubmitted) {
