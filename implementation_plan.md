@@ -49,3 +49,10 @@
 - [x] Add `acceptingRulesRef` / `startingSectionRef` double-click guards, vendor fullscreen check, and raise `lastWarning` z-index to `z-[10000]` in `TestTaking.tsx`
 - [x] Reset `isUnloadingRef` on focus/visible recovery in `useAntiCheat.ts`, trim auth inputs in `authController.ts`, and guard empty pool in `adminController.ts`
 - [x] Re-run backend & frontend `tsc --noEmit`, production builds, and compiled `questionLoader`/`gradeAnswer` verification
+
+## Step 7: Cache-Control, Cold-Start & Crash-Recovery Hardening
+- [x] Add `no-store, no-cache, must-revalidate` HTML headers in `frontend/vercel.json` and auto-reload stale tabs via `frontend/src/utils/versionCheck.ts`
+- [x] Add MacBook notch tolerance (`screen.height - 40`), `getIsFullscreen()` guard before `setDenied`, and remove emojis in `FullscreenGuard.tsx`
+- [x] Add `ErrorBoundary.tsx` wrapping `App.tsx`, `warmUpBackend()` on Dashboard mount, `60s` `joinTest` timeout + clear cold-start/network error messages in `TestJoin.tsx`
+- [x] Add clean `exitFullscreenSafe()` on test completion and `useTheme()` sync in `TestTaking.tsx` settings modal
+- [x] Re-run frontend & backend `tsc --noEmit` + production builds and push to `origin/main` & `ieltsimperia/main`

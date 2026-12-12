@@ -13,6 +13,14 @@ export const backendOrigin = isDev ? '' : (import.meta.env.VITE_API_URL || '');
 export const uploadsURL = (relativePath: string) =>
   `${backendOrigin}/uploads/${relativePath}`;
 
+export async function warmUpBackend(): Promise<void> {
+  try {
+    await fetch(`${backendOrigin}/health`, { method: 'GET', cache: 'no-store' });
+  } catch {
+    // Non-fatal background wake-up ping
+  }
+}
+
 const api = axios.create({ baseURL, timeout: 30000 });
 
 api.interceptors.request.use(config => {
@@ -73,7 +81,7 @@ export const adminApi = {
 
 export const studentApi = {
   getDashboard: () => api.get('/student/dashboard'),
-  joinTest: (pin: string) => api.post('/student/test/join', { pin }),
+  joinTest: (pin: string) => api.post('/student/test/join', { pin }, { timeout: 60000 }),
   advanceSection: (testSessionId: string, answers?: object[], currentSectionOrder?: number) =>
     api.post('/student/test/advance', { testSessionId, answers, currentSectionOrder }, { timeout: 60000 }),
   confirmSection: (testSessionId: string) =>
@@ -81,7 +89,7 @@ export const studentApi = {
   submitTest: (testSessionId: string, answers: object[]) =>
     api.post(`/student/test/${testSessionId}/submit`, { answers }, { timeout: 60000 }),
   saveAnswers: (testSessionId: string, answers: object[]) =>
-    api.post('/student/test/save-answers', { testSessionId, answers }),
+    api.post('/student/test/save-answers', { testSessionId, answers }, { timeout: 15000 }),
   reportTabSwitch: (testSessionId: string, violationType?: string, isFatal?: boolean) =>
     api.post('/student/test/tab-switch', { testSessionId, violationType, isFatal }),
   getActiveSession: () => api.get('/student/test/active'),

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { AlertTriangle, WifiOff } from 'lucide-react';
 import { useTest } from '../../context/TestContext';
 import { SS_PIN, SS_ANSWERS, SS_RULES_ACCEPTED } from '../../context/TestContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useAntiCheat } from '../../hooks/useAntiCheat';
 import { studentApi } from '../../services/api';
 import { connectSocket } from '../../services/socketClient';
@@ -36,11 +37,43 @@ function getExerciseAnswerKeys(ex: ClientExercise): string[] {
   return keys;
 }
 
+function hasApiFullscreen(): boolean {
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+    mozFullScreenElement?: Element | null;
+    msFullscreenElement?: Element | null;
+  };
+  return !!(
+    doc.fullscreenElement ||
+    doc.webkitFullscreenElement ||
+    doc.mozFullScreenElement ||
+    doc.msFullscreenElement
+  );
+}
+
+function exitFullscreenSafe(): void {
+  try {
+    if (!hasApiFullscreen()) return;
+    const doc = document as Document & {
+      webkitExitFullscreen?: () => Promise<void>;
+      mozCancelFullScreen?: () => Promise<void>;
+      msExitFullscreen?: () => Promise<void>;
+    };
+    const exit = doc.exitFullscreen || doc.webkitExitFullscreen || doc.mozCancelFullScreen || doc.msExitFullscreen;
+    if (exit) {
+      void Promise.resolve(exit.call(doc)).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function TestTaking() {
   const {
     phase, testSessionId, currentSection, title, sections, initialStrikes,
     setAnswer, answers, getAllAnswers, goToNextSection, completeTest, initTest, reset, serverTime,
   } = useTest();
+  const { toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -233,6 +266,7 @@ export default function TestTaking() {
           sessionStorage.removeItem(SS_RULES_ACCEPTED);
         } catch {}
         completeTest();
+        exitFullscreenSafe();
         if (res?.data?.data?.id) {
           navigate(`/student/results/${res.data.data.id}`, { replace: true });
         } else {
@@ -308,19 +342,8 @@ export default function TestTaking() {
   const handleStartPendingSection = useCallback(async () => {
     if (!pendingSection || !testSessionId || startingSectionRef.current) return;
     startingSectionRef.current = true;
-    const doc = document as Document & {
-      webkitFullscreenElement?: Element | null;
-      mozFullScreenElement?: Element | null;
-      msFullscreenElement?: Element | null;
-    };
-    const hasFullscreen = !!(
-      doc.fullscreenElement ||
-      doc.webkitFullscreenElement ||
-      doc.mozFullScreenElement ||
-      doc.msFullscreenElement
-    );
     // Trigger fullscreen synchronously inside click gesture before awaiting network
-    if (!hasFullscreen) {
+    if (!hasApiFullscreen()) {
       void enterFullscreen();
     }
     let updatedSection = pendingSection;
@@ -464,7 +487,7 @@ export default function TestTaking() {
               type="button"
               onClick={() => {
                 dismissWarning();
-                if (!document.fullscreenElement) enterFullscreen();
+                if (!hasApiFullscreen()) void enterFullscreen();
               }}
               className="w-full py-3.5 rounded-2xl bg-gray-900 dark:bg-white text-white dark:text-gray-900 font-bold text-sm hover:opacity-90 transition-all shadow-lg"
             >
@@ -713,7 +736,7 @@ export default function TestTaking() {
                   <p className="text-xs text-gray-500 dark:text-gray-400">Ko&apos;zni toliqtirmaslik uchun</p>
                 </div>
                 <button
-                  onClick={() => document.documentElement.classList.toggle('dark')}
+                  onClick={toggleTheme}
                   className="w-12 h-6 bg-gray-200 dark:bg-emerald-600 rounded-full relative transition-colors"
                 >
                   <div className="w-5 h-5 bg-white rounded-full absolute top-0.5 left-0.5 dark:translate-x-6 transition-transform shadow-sm" />

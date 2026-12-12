@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { studentApi } from '../../services/api';
+import { studentApi, warmUpBackend } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import Loading from '../Common/Loading';
 import TestJoin from './TestJoin';
@@ -38,6 +38,7 @@ export default function StudentDashboard() {
 
   useEffect(() => {
     void reloadIfNewVersion();
+    void warmUpBackend();
     studentApi.getDashboard().then(res => setData(res.data.data)).finally(() => setLoading(false));
   }, []);
 

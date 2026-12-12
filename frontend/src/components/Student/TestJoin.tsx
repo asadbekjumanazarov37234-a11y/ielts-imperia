@@ -75,8 +75,14 @@ export default function TestJoin({ onClose }: Props) {
       } catch {}
       initTest(data); onClose(); navigate('/student/test');
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message;
-      setError(msg || 'Invalid PIN or test not available');
+      const axiosErr = err as { code?: string; response?: { status?: number; data?: { message?: string } } };
+      const status = axiosErr?.response?.status;
+      const msg = axiosErr?.response?.data?.message;
+      if (axiosErr?.code === 'ECONNABORTED' || !axiosErr?.response || (status && status >= 500)) {
+        setError("Serverga ulanib bo'lmadi yoki server uyg'onmoqda. 5 soniyadan keyin qayta urinib ko'ring.");
+      } else {
+        setError(msg || 'Invalid PIN or test not available');
+      }
     } finally { setLoading(false); }
   };
 

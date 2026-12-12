@@ -7,6 +7,7 @@ import RegisterPage from './pages/RegisterPage';
 import AdminPage from './pages/AdminPage';
 import StudentPage from './pages/StudentPage';
 import Loading from './components/Common/Loading';
+import ErrorBoundary from './components/Common/ErrorBoundary';
 
 function AppRoutes() {
   const { user, token, isLoading } = useAuth();
@@ -45,14 +46,16 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <ThemeProvider>
-        <AuthProvider>
-          <TestProvider>
-            <AppRoutes />
-          </TestProvider>
-        </AuthProvider>
-      </ThemeProvider>
-    </BrowserRouter>
+    <ErrorBoundary>
+      <BrowserRouter>
+        <ThemeProvider>
+          <AuthProvider>
+            <TestProvider>
+              <AppRoutes />
+            </TestProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </BrowserRouter>
+    </ErrorBoundary>
   );
 }
