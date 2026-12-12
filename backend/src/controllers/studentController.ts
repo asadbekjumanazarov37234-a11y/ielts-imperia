@@ -1,22 +1,43 @@
 import { Response } from 'express';
 import { z } from 'zod';
 import { AuthRequest, SubmitAnswer } from '../types';
-import { joinTest, advanceSection, recordTabSwitch, updateActiveAnswers } from '../services/sessionService';
+import { joinTest, advanceSection, confirmSectionStart, recordTabSwitch, updateActiveAnswers } from '../services/sessionService';
 import { submitTest } from '../services/resultService';
 import prisma from '../config/database';
 import { getIO } from '../socket/socketHandler';
 
 const joinSchema = z.object({ pin: z.string().length(4).regex(/^\d{4}$/) });
 
+const answerItemSchema = z.object({
+  questionId: z.string(),
+  questionType: z.string().transform(v => v.toUpperCase()).pipe(z.enum(['VOCABULARY', 'GRAMMAR'])),
+  selectedAnswer: z.string(),
+  questionText: z.string().optional().default(''),
+});
+
 const submitSchema = z.object({
-  answers: z.array(
-    z.object({
-      questionId: z.string(),
-      questionType: z.string().transform(v => v.toUpperCase()).pipe(z.enum(['VOCABULARY', 'GRAMMAR'])),
-      selectedAnswer: z.string(),
-      questionText: z.string().optional().default(''),
-    })
-  ).default([]),
+  answers: z.array(answerItemSchema).default([]),
+});
+
+const advanceSchema = z.object({
+  testSessionId: z.string().min(1),
+  answers: z.array(answerItemSchema).optional().default([]),
+  currentSectionOrder: z.number().int().min(1).optional(),
+});
+
+const saveAnswersSchema = z.object({
+  testSessionId: z.string().min(1),
+  answers: z.array(answerItemSchema),
+});
+
+const confirmSectionSchema = z.object({
+  testSessionId: z.string().min(1),
+});
+
+const tabSwitchSchema = z.object({
+  testSessionId: z.string().min(1),
+  violationType: z.string().optional(),
+  isFatal: z.boolean().optional(),
 });
 
 export async function handleJoinTest(req: AuthRequest, res: Response): Promise<void> {
@@ -28,14 +49,20 @@ export async function handleJoinTest(req: AuthRequest, res: Response): Promise<v
     }
     const data = await joinTest(req.user!.userId, parsed.data.pin);
 
-    // Notify admin via socket
-    const io = getIO();
-    io.to(`admin_room`).emit('student_joined', {
-      studentId: req.user!.userId,
-      username: req.user!.username,
-      testSessionId: data.testSessionId,
-      pinCode: parsed.data.pin,
-    });
+    // Notify admin via socket only when joining/resuming an active test
+    if (!('autoSubmitted' in data && data.autoSubmitted)) {
+      try {
+        const io = getIO();
+        io.to(`admin_room`).emit('student_joined', {
+          studentId: req.user!.userId,
+          username: req.user!.username,
+          testSessionId: data.testSessionId,
+          pinCode: parsed.data.pin,
+        });
+      } catch (socketErr) {
+        console.warn('[Join] Socket notify failed (non-fatal):', socketErr);
+      }
+    }
 
     res.json({ success: true, data });
   } catch (err: unknown) {
@@ -46,12 +73,17 @@ export async function handleJoinTest(req: AuthRequest, res: Response): Promise<v
 
 export async function handleAdvanceSection(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const { testSessionId, answers } = req.body;
-    if (!testSessionId) {
-      res.status(400).json({ success: false, message: 'testSessionId required' });
+    const parsed = advanceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: 'Invalid advance payload' });
       return;
     }
-    const nextSection = await advanceSection(req.user!.userId, testSessionId, (answers || []) as SubmitAnswer[]);
+    const nextSection = await advanceSection(
+      req.user!.userId,
+      parsed.data.testSessionId,
+      parsed.data.answers as SubmitAnswer[],
+      parsed.data.currentSectionOrder
+    );
     res.json({ success: true, data: nextSection });
   } catch (err: unknown) {
     console.error('[Advance] Error:', err);
@@ -60,14 +92,33 @@ export async function handleAdvanceSection(req: AuthRequest, res: Response): Pro
   }
 }
 
-export async function handleSubmitAnswers(req: AuthRequest, res: Response): Promise<void> {
+export async function handleConfirmSection(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const { testSessionId, answers } = req.body;
-    if (!testSessionId || !answers) {
-      res.status(400).json({ success: false, message: 'testSessionId and answers required' });
+    const parsed = confirmSectionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: 'testSessionId required' });
       return;
     }
-    await updateActiveAnswers(req.user!.userId, testSessionId, answers as SubmitAnswer[]);
+    const timing = await confirmSectionStart(req.user!.userId, parsed.data.testSessionId);
+    res.json({ success: true, data: timing });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to confirm section start';
+    res.status(400).json({ success: false, message });
+  }
+}
+
+export async function handleSubmitAnswers(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const parsed = saveAnswersSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: 'testSessionId and valid answers required' });
+      return;
+    }
+    await updateActiveAnswers(
+      req.user!.userId,
+      parsed.data.testSessionId,
+      parsed.data.answers as SubmitAnswer[]
+    );
     res.json({ success: true });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to save answers';
@@ -110,22 +161,29 @@ export async function handleSubmitTest(req: AuthRequest, res: Response): Promise
 
 export async function handleTabSwitch(req: AuthRequest, res: Response): Promise<void> {
   try {
-    const { testSessionId } = req.body;
-    if (!testSessionId) {
+    const parsed = tabSwitchSchema.safeParse(req.body);
+    if (!parsed.success) {
       res.status(400).json({ success: false, message: 'testSessionId required' });
       return;
     }
+    const { testSessionId, violationType, isFatal } = parsed.data;
 
     const count = await recordTabSwitch(req.user!.userId, testSessionId);
 
-    const io = getIO();
-    io.to(`admin_room`).emit('tab_switch_detected', {
-      studentId: req.user!.userId,
-      username: req.user!.username,
-      testSessionId,
-      tabSwitchCount: count,
-      timestamp: new Date(),
-    });
+    try {
+      const io = getIO();
+      io.to(`admin_room`).emit('student_violation', {
+        studentId: req.user!.userId,
+        username: req.user!.username,
+        testSessionId,
+        violationType: violationType || 'tab-switch',
+        strikeCount: count,
+        isFatal: isFatal ?? count >= 3,
+        timestamp: new Date(),
+      });
+    } catch (socketErr) {
+      console.warn('[TabSwitch] Socket notify failed (non-fatal):', socketErr);
+    }
 
     res.json({ success: true, data: { tabSwitchCount: count } });
   } catch {

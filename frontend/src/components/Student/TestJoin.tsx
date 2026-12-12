@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { studentApi } from '../../services/api';
 import { useTest } from '../../context/TestContext';
-import { SS_PIN, SS_ANSWERS } from '../../context/TestContext';
+import { SS_PIN, SS_ANSWERS, SS_RULES_ACCEPTED } from '../../context/TestContext';
 
 interface Props { onClose: () => void; }
 
@@ -23,7 +23,7 @@ export default function TestJoin({ onClose }: Props) {
   const pin = digits.join('');
 
   const handleDigit = (idx: number, value: string) => {
-    const v = value.replace(/D/g, '').slice(0, 1);
+    const v = value.replace(/\D/g, '').slice(0, 1);
     setDigits(prev => { const d = [...prev]; d[idx] = v; return d; });
     if (v && idx < 3) inputs.current[idx + 1]?.focus();
   };
@@ -31,7 +31,7 @@ export default function TestJoin({ onClose }: Props) {
     if (e.key === 'Backspace' && !digits[idx] && idx > 0) inputs.current[idx - 1]?.focus();
   };
   const handlePaste = (e: React.ClipboardEvent) => {
-    const p = e.clipboardData.getData('text').replace(/D/g, '').slice(0, 4);
+    const p = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 4);
     if (p.length === 4) { setDigits(p.split('')); inputs.current[3]?.focus(); }
   };
   const handleSubmit = async (e: React.FormEvent) => {
@@ -40,12 +40,26 @@ export default function TestJoin({ onClose }: Props) {
     setError(''); setLoading(true);
     try {
       const res = await studentApi.joinTest(pin);
-      // Save PIN for auto-rejoin on refresh; clear stale answers from any prior test
+      const data = res.data.data;
+      if (data?.autoSubmitted) {
+        try {
+          sessionStorage.removeItem(SS_ANSWERS);
+          sessionStorage.removeItem(SS_PIN);
+        } catch {}
+        onClose();
+        navigate(data.resultId ? `/student/results/${data.resultId}` : '/student/results');
+        return;
+      }
+      // Save PIN for auto-rejoin on refresh; clear stale answers and rules state when starting a different test
       try {
+        const previousPin = sessionStorage.getItem(SS_PIN);
+        if (previousPin !== pin) {
+          sessionStorage.removeItem(SS_RULES_ACCEPTED);
+        }
         sessionStorage.removeItem(SS_ANSWERS);
         sessionStorage.setItem(SS_PIN, pin);
       } catch {}
-      initTest(res.data.data); onClose(); navigate('/student/test');
+      initTest(data); onClose(); navigate('/student/test');
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message;
       setError(msg || 'Invalid PIN or test not available');

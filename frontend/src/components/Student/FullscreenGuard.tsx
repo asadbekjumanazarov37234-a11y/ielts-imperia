@@ -1,13 +1,14 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Lock, Info } from 'lucide-react';
 
 interface FullscreenGuardProps {
-    onEnterFullscreen: () => void;
+    onEnterFullscreen?: () => void;
     isEnabled: boolean;
 }
 
 /**
  * Returns true if the document is currently in any fullscreen mode,
- * handling all vendor-prefixed variants.
+ * handling all vendor-prefixed variants, F11, and macOS notch fullscreen.
  */
 function getIsFullscreen(): boolean {
     const doc = document as Document & {
@@ -15,12 +16,16 @@ function getIsFullscreen(): boolean {
         mozFullScreenElement?: Element | null;
         msFullscreenElement?: Element | null;
     };
-    return !!(
+    const apiFs = !!(
         doc.fullscreenElement ||
         doc.webkitFullscreenElement ||
         doc.mozFullScreenElement ||
         doc.msFullscreenElement
     );
+    const viewportFs =
+        window.innerHeight >= window.screen.height - 40 &&
+        window.innerWidth >= window.screen.width - 10;
+    return apiFs || viewportFs;
 }
 
 /**
@@ -55,7 +60,7 @@ export default function FullscreenGuard({ onEnterFullscreen, isEnabled }: Fullsc
     const [errorMsg, setErrorMsg] = useState('');
     const retryCountRef = useRef(0);
 
-    // Listen to all vendor-prefixed fullscreen events
+    // Listen to all vendor-prefixed fullscreen events and F11 resize changes
     useEffect(() => {
         if (!isEnabled) return;
 
@@ -70,32 +75,67 @@ export default function FullscreenGuard({ onEnterFullscreen, isEnabled }: Fullsc
             }
         };
 
+        // Sync immediately whenever guard becomes enabled
+        handleChange();
+
         document.addEventListener('fullscreenchange', handleChange);
         document.addEventListener('webkitfullscreenchange', handleChange);
         document.addEventListener('mozfullscreenchange', handleChange);
         document.addEventListener('MSFullscreenChange', handleChange);
+        window.addEventListener('resize', handleChange);
+
+        // Safety poll while guard is visible so missed fullscreen events never trap students
+        const safetyPoll = setInterval(() => {
+            if (getIsFullscreen()) {
+                handleChange();
+            }
+        }, 500);
 
         return () => {
+            clearInterval(safetyPoll);
             document.removeEventListener('fullscreenchange', handleChange);
             document.removeEventListener('webkitfullscreenchange', handleChange);
             document.removeEventListener('mozfullscreenchange', handleChange);
             document.removeEventListener('MSFullscreenChange', handleChange);
+            window.removeEventListener('resize', handleChange);
         };
     }, [isEnabled]);
 
     const handleClick = useCallback(async () => {
+        if (getIsFullscreen()) {
+            setIsFullscreen(true);
+            setLoading(false);
+            setDenied(false);
+            setErrorMsg('');
+            retryCountRef.current = 0;
+            return;
+        }
+
         setLoading(true);
         setDenied(false);
         setErrorMsg('');
         retryCountRef.current += 1;
 
-        // Also call parent callback (e.g. to update state in TestTaking)
-        try { onEnterFullscreen(); } catch { /* ignore */ }
-
         try {
-            await requestFullscreenCrossBrowser(document.documentElement);
-            // Success: fullscreenchange event will update isFullscreen state
+            await Promise.race([
+                requestFullscreenCrossBrowser(document.documentElement),
+                new Promise<void>(resolve => setTimeout(resolve, 3000)),
+            ]);
+            const fsNow = getIsFullscreen();
+            setIsFullscreen(fsNow);
+            if (fsNow) {
+                try { onEnterFullscreen?.(); } catch { /* ignore */ }
+            } else if (retryCountRef.current >= 2) {
+                setDenied(true);
+            }
         } catch (err: unknown) {
+            if (getIsFullscreen()) {
+                setIsFullscreen(true);
+                setDenied(false);
+                setErrorMsg('');
+                retryCountRef.current = 0;
+                return;
+            }
             const msg = err instanceof Error ? err.message : 'Noma\'lum xatolik';
 
             // If browser denied due to security policy (user didn't interact or blocked)
@@ -109,9 +149,9 @@ export default function FullscreenGuard({ onEnterFullscreen, isEnabled }: Fullsc
 
             setDenied(isDenied || retryCountRef.current >= 2);
             setErrorMsg(msg);
-            setLoading(false);
-
             console.warn('[FullscreenGuard] Fullscreen denied:', msg);
+        } finally {
+            setLoading(false);
         }
     }, [onEnterFullscreen]);
 
@@ -146,18 +186,24 @@ export default function FullscreenGuard({ onEnterFullscreen, isEnabled }: Fullsc
                             </p>
                             <div className="bg-slate-800/80 rounded-2xl p-4 text-xs text-slate-300 space-y-2 ring-1 ring-white/10">
                                 <p className="font-semibold text-white">Quyidagilardan birini bajaring:</p>
-                                <ul className="space-y-1.5 list-none">
-                                    <li className="flex items-start gap-2">
-                                        <span className="text-emerald-400 shrink-0 mt-0.5">①</span>
-                                        <span>Brauzer manzil satridagi <strong className="text-white">🔒</strong> yoki <strong className="text-white">ⓘ</strong> belgisini bosing → <strong className="text-white">"To'liq ekran"</strong> ruxsatini bering</span>
+                                <ul className="space-y-2 list-none">
+                                    <li className="flex items-start gap-2.5">
+                                        <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5">1</span>
+                                        <span>
+                                            Brauzer manzil satridagi{' '}
+                                            <Lock className="w-3 h-3 inline text-white mx-0.5 align-text-bottom" />{' '}
+                                            yoki{' '}
+                                            <Info className="w-3 h-3 inline text-white mx-0.5 align-text-bottom" />{' '}
+                                            belgisini bosing → <strong className="text-white">&quot;To&apos;liq ekran&quot;</strong> ruxsatini bering
+                                        </span>
                                     </li>
-                                    <li className="flex items-start gap-2">
-                                        <span className="text-emerald-400 shrink-0 mt-0.5">②</span>
-                                        <span>Sahifani yangilang (F5), so'ng yana urinib ko'ring</span>
+                                    <li className="flex items-start gap-2.5">
+                                        <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5">2</span>
+                                        <span>Sahifani yangilang (F5), so&apos;ng yana urinib ko&apos;ring</span>
                                     </li>
-                                    <li className="flex items-start gap-2">
-                                        <span className="text-emerald-400 shrink-0 mt-0.5">③</span>
-                                        <span>Klaviaturadan <kbd className="px-1.5 py-0.5 bg-slate-700 rounded text-white text-[10px] font-mono">F11</kbd> tugmasini bosib to'liq ekranga o'ting</span>
+                                    <li className="flex items-start gap-2.5">
+                                        <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5">3</span>
+                                        <span>Klaviaturadan <kbd className="px-1.5 py-0.5 bg-slate-700 rounded text-white text-[10px] font-mono">F11</kbd> tugmasini bosib to&apos;liq ekranga o&apos;ting</span>
                                     </li>
                                 </ul>
                             </div>

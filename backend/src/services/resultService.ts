@@ -1,6 +1,5 @@
 import prisma from '../config/database';
 import { SubmitAnswer } from '../types';
-import { clearAnswerMap } from './sessionService';
 import { loadAllExercises, loadExercisesFromGroups, loadPracticeQuestionsFromGroups } from '../utils/questionLoader';
 
 export function normalizeAnswer(s: string): string {
@@ -93,7 +92,20 @@ export async function submitTest(studentId: string, testSessionId: string, answe
   ]);
 
   if (!testSession) throw new Error('Test topilmadi');
-  if (!activeSession) throw new Error('Aktiv sessiya topilmadi. Test allaqachon yakunlangan bo\'lishi mumkin');
+  if (!activeSession) {
+    // Check for an idempotent recent result (e.g. from a double-click or timer race)
+    const recentResult = await prisma.result.findFirst({
+      where: {
+        studentId,
+        testSessionId,
+        submittedAt: { gte: new Date(Date.now() - 2 * 60 * 1000) },
+      },
+      include: { answers: true },
+      orderBy: { submittedAt: 'desc' },
+    });
+    if (recentResult) return recentResult;
+    throw new Error('Aktiv sessiya topilmadi. Test allaqachon yakunlangan bo\'lishi mumkin');
+  }
 
   let selectedExercisesMap: Record<string, string[]> = {};
   let selectedQuestionsMap: Record<string, string[]> = {};
@@ -140,7 +152,8 @@ export async function submitTest(studentId: string, testSessionId: string, answe
         if (ex) {
           for (const q of ex.questions) {
             const anyQ = q as Record<string, unknown>;
-            const blankCount = (q.text || '').split('___').length - 1;
+            const blankSource = (ex.type === 'sentence_transformation' ? (anyQ.prompt as string | undefined) : undefined) || q.text || '';
+            const blankCount = blankSource.split('___').length - 1;
 
             const baseQuestionId = `${ex.id}_${q.id}`;
             const allowedQuestions = selectedQuestionsMap[String(sec.sectionOrder)];
@@ -222,40 +235,55 @@ export async function submitTest(studentId: string, testSessionId: string, answe
   const totalQuestions = vocabTotal + grammarTotal;
   const totalScore = totalQuestions > 0 ? (totalCorrect / totalQuestions) * 100 : 0;
 
-  // Calculate attempt number
-  const previousAttempts = await prisma.result.count({
-    where: { studentId, testSessionId },
-  });
-
-  const result = await prisma.result.create({
-    data: {
-      studentId,
-      testSessionId,
-      attemptNumber: previousAttempts + 1,
-      totalScore,
-      vocabScore,
-      grammarScore,
-      vocabCorrect: vocabTotal > 0 ? vocabCorrect : null,
-      vocabTotal: vocabTotal > 0 ? vocabTotal : null,
-      grammarCorrect: grammarTotal > 0 ? grammarCorrect : null,
-      grammarTotal: grammarTotal > 0 ? grammarTotal : null,
-      isCompleted: true,
-      answers: {
-        create: studentAnswers,
-      },
-    },
-    include: { answers: true },
-  });
-
-  // Deactivate session
-  if (activeSession) {
-    await prisma.activeSession.update({
-      where: { id: activeSession.id },
+  // Atomically claim the active session and record the result inside a transaction
+  const result = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.activeSession.updateMany({
+      where: { id: activeSession.id, isActive: true },
       data: { isActive: false },
     });
+    if (claimed.count === 0) return null;
+
+    const previousAttempts = await tx.result.count({
+      where: { studentId, testSessionId },
+    });
+
+    return tx.result.create({
+      data: {
+        studentId,
+        testSessionId,
+        attemptNumber: previousAttempts + 1,
+        totalScore,
+        vocabScore,
+        grammarScore,
+        vocabCorrect: vocabTotal > 0 ? vocabCorrect : null,
+        vocabTotal: vocabTotal > 0 ? vocabTotal : null,
+        grammarCorrect: grammarTotal > 0 ? grammarCorrect : null,
+        grammarTotal: grammarTotal > 0 ? grammarTotal : null,
+        isCompleted: true,
+        answers: {
+          createMany: {
+            data: studentAnswers,
+          },
+        },
+      },
+      include: { answers: true },
+    });
+  });
+
+  if (!result) {
+    const recentResult = await prisma.result.findFirst({
+      where: {
+        studentId,
+        testSessionId,
+        submittedAt: { gte: new Date(Date.now() - 2 * 60 * 1000) },
+      },
+      include: { answers: true },
+      orderBy: { submittedAt: 'desc' },
+    });
+    if (recentResult) return recentResult;
+    throw new Error('Aktiv sessiya topilmadi. Test allaqachon yakunlangan bo\'lishi mumkin');
   }
 
-  clearAnswerMap(studentId, testSessionId);
   return result;
 }
 

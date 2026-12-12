@@ -24,7 +24,12 @@ api.interceptors.request.use(config => {
 api.interceptors.response.use(
   res => res,
   err => {
-    if (err.response?.status === 401) {
+    const reqUrl: string = err.config?.url || '';
+    const isAuthAttempt =
+      reqUrl.includes('/auth/login') ||
+      reqUrl.includes('/auth/register') ||
+      reqUrl.includes('/auth/reset-password');
+    if (err.response?.status === 401 && !isAuthAttempt && window.location.pathname !== '/login') {
       removeToken();
       window.location.href = '/login';
     }
@@ -69,14 +74,16 @@ export const adminApi = {
 export const studentApi = {
   getDashboard: () => api.get('/student/dashboard'),
   joinTest: (pin: string) => api.post('/student/test/join', { pin }),
-  advanceSection: (testSessionId: string, answers?: object[]) =>
-    api.post('/student/test/advance', { testSessionId, answers }, { timeout: 60000 }),
+  advanceSection: (testSessionId: string, answers?: object[], currentSectionOrder?: number) =>
+    api.post('/student/test/advance', { testSessionId, answers, currentSectionOrder }, { timeout: 60000 }),
+  confirmSection: (testSessionId: string) =>
+    api.post('/student/test/confirm-section', { testSessionId }),
   submitTest: (testSessionId: string, answers: object[]) =>
     api.post(`/student/test/${testSessionId}/submit`, { answers }, { timeout: 60000 }),
   saveAnswers: (testSessionId: string, answers: object[]) =>
     api.post('/student/test/save-answers', { testSessionId, answers }),
-  reportTabSwitch: (testSessionId: string) =>
-    api.post('/student/test/tab-switch', { testSessionId }),
+  reportTabSwitch: (testSessionId: string, violationType?: string, isFatal?: boolean) =>
+    api.post('/student/test/tab-switch', { testSessionId, violationType, isFatal }),
   getActiveSession: () => api.get('/student/test/active'),
   getResults: () => api.get('/student/results'),
   getResultDetail: (id: string) => api.get(`/student/results/${id}`),

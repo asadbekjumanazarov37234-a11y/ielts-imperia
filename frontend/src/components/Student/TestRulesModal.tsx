@@ -48,7 +48,7 @@ export default function TestRulesModal({ onAccept, title }: TestRulesModalProps)
                             <div className="space-y-1">
                                 <h3 className="font-black text-gray-900 dark:text-gray-100 uppercase text-sm tracking-wide">Taqiqlangan harakatlar</h3>
                                 <p className="text-gray-600 dark:text-gray-400 text-sm leading-relaxed text-red-600 dark:text-red-400 font-bold">
-                                    Boshqa oynaga o'tish (Alt+Tab), fokusni yo'qotish (blur), yoki boshqa ilovalarni ochishga urinish darhol chetlatishga sabab bo'ladi.
+                                    Boshqa oynaga o&apos;tish (Alt+Tab), fokusni yo&apos;qotish (blur), yoki boshqa ilovalarni ochishga urinish qoidabuzarlik hisoblanadi.
                                 </p>
                             </div>
                         </div>
@@ -70,9 +70,9 @@ export default function TestRulesModal({ onAccept, title }: TestRulesModalProps)
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                             </svg>
                             <div>
-                                <h4 className="text-red-700 dark:text-red-400 font-black text-xs uppercase tracking-widest mb-1">Qat'iy Oqibatlar</h4>
+                                <h4 className="text-red-700 dark:text-red-400 font-black text-xs uppercase tracking-widest mb-1">3-Strike Qoidasi</h4>
                                 <p className="text-red-600/80 dark:text-red-400/80 text-xs font-semibold leading-relaxed">
-                                    Hech qanday ogohlantirish berilmaydi. Birinchi xatodanoq siz testdan chiqarib yuborilasiz va barcha javoblaringiz bekor qilinadi.
+                                    Sizga 2 marta ogohlantirish beriladi. 3-chi qoidabuzarlikda test avtomatik yakunlanadi va siz chetlatilasiz.
                                 </p>
                             </div>
                         </div>

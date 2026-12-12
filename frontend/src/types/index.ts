@@ -123,6 +123,9 @@ export interface JoinTestResponse {
   /** ISO string of the server clock at the moment this response was generated.
    *  Used to correct client-side timer drift. */
   serverTime?: string;
+  tabSwitchCount?: number;
+  autoSubmitted?: boolean;
+  resultId?: string;
   sections: SectionConfig[];
   currentSection: CurrentSection;
 }

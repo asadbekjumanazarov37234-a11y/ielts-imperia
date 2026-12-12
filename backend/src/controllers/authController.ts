@@ -5,14 +5,14 @@ import { AuthRequest } from '../types';
 import prisma from '../config/database';
 
 const registerSchema = z.object({
-  fullName: z.string().min(2).max(100),
-  phoneNumber: z.string().min(7).max(20),
-  username: z.string().min(3).max(30).regex(/^[a-zA-Z0-9_]+$/, 'Only letters, numbers, underscores'),
+  fullName: z.string().trim().min(2).max(100),
+  phoneNumber: z.string().trim().min(7).max(30),
+  username: z.string().trim().min(3).max(30).regex(/^[a-zA-Z0-9_]+$/, 'Only letters, numbers, underscores'),
   password: z.string().min(6).max(100),
 });
 
 const loginSchema = z.object({
-  username: z.string().min(1),
+  username: z.string().trim().min(1),
   password: z.string().min(1),
 });
 

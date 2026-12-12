@@ -1,4 +1,5 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import { Flag } from 'lucide-react';
 import { ClientPracticeQuestion, SubmitAnswer } from '../../types';
 
 interface Props {
@@ -16,6 +17,7 @@ export default function PracticeTestRenderer({ questions, subject, answers, onAn
   const [currentIdx, setCurrentIdx] = useState(0);
   const [flagged, setFlagged] = useState<Set<number>>(new Set());
   const [showConfirm, setShowConfirm] = useState(false);
+  const autoAdvanceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const total = questions.length;
   const current = questions[currentIdx];
@@ -24,7 +26,17 @@ export default function PracticeTestRenderer({ questions, subject, answers, onAn
     onIndexChange?.(currentIdx);
   }, [currentIdx, onIndexChange]);
 
+  useEffect(() => {
+    return () => {
+      if (autoAdvanceRef.current) clearTimeout(autoAdvanceRef.current);
+    };
+  }, []);
+
   const goTo = useCallback((idx: number) => {
+    if (autoAdvanceRef.current) {
+      clearTimeout(autoAdvanceRef.current);
+      autoAdvanceRef.current = null;
+    }
     setCurrentIdx(Math.max(0, Math.min(total - 1, idx)));
   }, [total]);
 
@@ -45,9 +57,17 @@ export default function PracticeTestRenderer({ questions, subject, answers, onAn
       selectedAnswer: optionText,
       questionText: current.text,
     });
-    // auto-advance to next unanswered question
+    if (autoAdvanceRef.current) {
+      clearTimeout(autoAdvanceRef.current);
+      autoAdvanceRef.current = null;
+    }
+    // auto-advance safely to the next question
     if (currentIdx < total - 1) {
-      setTimeout(() => setCurrentIdx(i => i + 1), 280);
+      const targetIdx = Math.min(total - 1, currentIdx + 1);
+      autoAdvanceRef.current = setTimeout(() => {
+        autoAdvanceRef.current = null;
+        setCurrentIdx(targetIdx);
+      }, 280);
     }
   }, [current, subject, onAnswer, currentIdx, total]);
 
@@ -137,8 +157,9 @@ export default function PracticeTestRenderer({ questions, subject, answers, onAn
           {/* Flagged list */}
           {flaggedList.length > 0 && (
             <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/50 rounded-2xl px-4 py-3">
-              <p className="text-xs font-bold text-amber-700 dark:text-amber-400 mb-2">
-                🚩 Belgilangan savollar:
+              <p className="text-xs font-bold text-amber-700 dark:text-amber-400 mb-2 flex items-center gap-1.5">
+                <Flag className="w-3.5 h-3.5" />
+                Belgilangan savollar:
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {flaggedList.map(i => (

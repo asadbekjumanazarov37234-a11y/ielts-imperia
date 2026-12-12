@@ -7,10 +7,11 @@ interface TimerProps {
   /** ISO string returned by the server in the same response as `deadline`.
    *  When provided the timer corrects for client/server clock drift. */
   serverTime?: string | null;
+  paused?: boolean;
 }
 
-export default function Timer({ deadline, onExpire, label = 'Time Remaining', serverTime }: TimerProps) {
-  const { display, isWarning, isCritical } = useTimer(deadline, onExpire, serverTime);
+export default function Timer({ deadline, onExpire, label = 'Time Remaining', serverTime, paused = false }: TimerProps) {
+  const { display, isWarning, isCritical } = useTimer(deadline, onExpire, serverTime, paused);
 
   return (
     <div className={`flex items-center gap-2 font-bold transition-colors ${

@@ -143,7 +143,7 @@ function DialoguePassageWithInputs({ lines, questions, getAnswer, recordAnswer }
         }
 
         const val = getAnswer(q.id);
-        const qNumber = (questions.indexOf(q) + 1) + (questions[0] && (questions[0] as any).displayOffset || 0);
+        const qNumber = (q as any).displayNumber ?? (questions.indexOf(q) + 1);
 
         parts.push(
           <span key={`q-${q.id}`} className="inline-flex items-center gap-1.5 mx-1 align-baseline">
@@ -244,7 +244,7 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
       return (
         <DialoguePassageWithInputs
           lines={dialogueLines!}
-          questions={exercise.questions || []}
+          questions={questionsWithOffset}
           getAnswer={getAnswer}
           recordAnswer={recordAnswer}
         />
@@ -348,7 +348,7 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
     // D. MCQ passage — mask answers with inline inputs
     if (exercise.type === 'mcq') {
       const text = exercise.passage || '';
-      const questions = [...(exercise.questions || [])].sort((a, b) => a.id - b.id);
+      const questions = [...questionsWithOffset].sort((a, b) => a.id - b.id);
 
       const markerRegex = /(?:(\d+)\s+)?\[(\d+)\]|\((\d+)\)/g;
       const hasMarkers = markerRegex.test(text);
@@ -379,40 +379,69 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
           sections.push({ type: 'text', content: text.slice(lastIndex) });
         }
       } else {
-        // Fallback: Masking logic
-        sections = [{ type: 'text', content: text }];
-        for (const q of questions) {
-          const parts = (q.text || '').split('___');
-          if (parts.length < 2) continue;
-          const before = parts[0].replace(/^\.\.\./, '').trim();
-          const after = parts[parts.length - 1].replace(/\.$/, '').replace(/,$/, '').trim();
-          const allOptionValues = Object.values(q.options || {}) as string[];
+        // Fallback: Match all answer spans against the original unmodified passage text
+        const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const spans: Array<{ start: number; end: number; q: ClientQuestion }> = [];
+        const overlaps = (s: number, e: number) => spans.some(r => s < r.end && e > r.start);
 
-          const newSections: typeof sections = [];
-          for (const sec of sections) {
-            if (sec.type !== 'text') { newSections.push(sec); continue; }
-            let replaced = false;
+        for (const q of questions) {
+          const allOptionValues = Object.values(q.options || {}) as string[];
+          const parts = (q.text || '').split('___');
+          let matched = false;
+
+          if (parts.length >= 2) {
+            const before = parts[0].replace(/^\.\.\./, '').trim();
+            const after = parts[parts.length - 1].replace(/\.$/, '').replace(/,$/, '').trim();
+            const before3 = escapeRegExp(before.slice(-30).trim());
+            const after3 = escapeRegExp(after.slice(0, 30).trim());
+
             for (const optVal of allOptionValues) {
-              const before3 = before.slice(-30).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
-              const after3 = after.slice(0, 30).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
-              const escapedOpt = optVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const escapedOpt = escapeRegExp(optVal);
               const pat = before3
-                ? new RegExp(`(${before3}\\s*)${escapedOpt}(\\s*${after3 || ''})`)
-                : new RegExp(`${escapedOpt}(\\s*${after3})`);
-              const m = sec.content.match(pat);
-              if (m && m.index !== undefined) {
+                ? new RegExp(`(${before3}\\s*)${escapedOpt}(\\s*${after3 || ''})`, 'g')
+                : new RegExp(`${escapedOpt}(\\s*${after3})`, 'g');
+              let m: RegExpExecArray | null;
+              while ((m = pat.exec(text)) !== null) {
                 const startIdx = m.index + (before3 ? m[1].length : 0);
                 const endIdx = startIdx + optVal.length;
-                newSections.push({ type: 'text', content: sec.content.slice(0, startIdx) });
-                newSections.push({ type: 'input', q });
-                newSections.push({ type: 'text', content: sec.content.slice(endIdx) });
-                replaced = true;
-                break;
+                if (!overlaps(startIdx, endIdx)) {
+                  spans.push({ start: startIdx, end: endIdx, q });
+                  matched = true;
+                  break;
+                }
               }
+              if (matched) break;
             }
-            if (!replaced) newSections.push(sec);
+          } else {
+            // Questions without ___ (e.g. "Which sentence is correct?")
+            for (const optVal of allOptionValues) {
+              if (!optVal || optVal.length < 4) continue;
+              let idx = text.indexOf(optVal);
+              while (idx !== -1) {
+                const endIdx = idx + optVal.length;
+                if (!overlaps(idx, endIdx)) {
+                  spans.push({ start: idx, end: endIdx, q });
+                  matched = true;
+                  break;
+                }
+                idx = text.indexOf(optVal, idx + 1);
+              }
+              if (matched) break;
+            }
           }
-          sections = newSections;
+        }
+
+        spans.sort((a, b) => a.start - b.start);
+        let cursor = 0;
+        for (const sp of spans) {
+          if (sp.start > cursor) {
+            sections.push({ type: 'text', content: text.slice(cursor, sp.start) });
+          }
+          sections.push({ type: 'input', q: sp.q });
+          cursor = sp.end;
+        }
+        if (cursor < text.length) {
+          sections.push({ type: 'text', content: text.slice(cursor) });
         }
       }
 
@@ -494,7 +523,7 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
         if (hasInlineMarkers || isDialogue) return null;
         return (
           <div className="space-y-6">
-            {questions.map(q => {
+            {questionsWithOffset.map(q => {
               const cleanText = q.text?.replace(/^\d+\.\s*/, '') || '';
               const parts = cleanText.split('___');
               const isMulti = parts.length > 2;
@@ -725,7 +754,7 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
                 <InstructionBox text={exercise.instruction} />
                 {exercise.image && (
                   <div className="mb-10 rounded-2xl overflow-hidden border border-gray-100 dark:border-gray-800 shadow-lg">
-                    <img src={`${uploadsURL}/${exercise.image}`} alt={exercise.title} className="w-full h-auto" />
+                    <img src={uploadsURL(exercise.image)} alt={exercise.title} className="w-full h-auto" />
                   </div>
                 )}
                 <div className="prose dark:prose-invert max-w-none">
@@ -742,7 +771,7 @@ export default function ExerciseRenderer({ exercise, answers, onAnswer, isFlagge
               <InstructionBox text={exercise.instruction} />
               {exercise.image && (
                 <div className="mb-10 rounded-2xl overflow-hidden border border-gray-100 dark:border-gray-800 shadow-lg">
-                  <img src={`${uploadsURL}/${exercise.image}`} alt={exercise.title} className="w-full h-auto" />
+                  <img src={uploadsURL(exercise.image)} alt={exercise.title} className="w-full h-auto" />
                 </div>
               )}
               <div className="space-y-12">

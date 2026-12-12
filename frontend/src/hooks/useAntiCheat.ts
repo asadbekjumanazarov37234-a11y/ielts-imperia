@@ -1,84 +1,241 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { studentApi } from '../services/api';
 import { getSocket } from '../services/socketClient';
 
-export function useAntiCheat(testSessionId: string | null, enabled: boolean) {
-  const lastViolation = useRef<number>(0);
-  const [fatalStrike, setFatalStrike] = useState(0);
+export const MAX_STRIKES = 3;
+
+export interface AntiCheatWarning {
+  count: number;
+  max: number;
+  type: 'tab-switch' | 'focus-loss';
+}
+
+function getStrikesStorageKey(testSessionId: string) {
+  return `ielts_strikes_${testSessionId}`;
+}
+
+function readStoredStrikes(testSessionId: string | null): number {
+  if (!testSessionId) return 0;
+  try {
+    const raw = sessionStorage.getItem(getStrikesStorageKey(testSessionId));
+    const parsed = raw ? parseInt(raw, 10) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredStrikes(testSessionId: string | null, count: number) {
+  if (!testSessionId) return;
+  try {
+    sessionStorage.setItem(getStrikesStorageKey(testSessionId), String(count));
+  } catch {}
+}
+
+function isViewportOrApiFullscreen(): boolean {
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+    mozFullScreenElement?: Element | null;
+    msFullscreenElement?: Element | null;
+  };
+  const apiFs = !!(
+    doc.fullscreenElement ||
+    doc.webkitFullscreenElement ||
+    doc.mozFullScreenElement ||
+    doc.msFullscreenElement
+  );
+  const viewportFs =
+    window.innerHeight >= window.screen.height - 40 &&
+    window.innerWidth >= window.screen.width - 10;
+  return apiFs || viewportFs;
+}
+
+export function useAntiCheat(
+  testSessionId: string | null,
+  enabled: boolean,
+  initialStrikes = 0,
+) {
+  const [strikeCount, setStrikeCount] = useState<number>(() =>
+    Math.max(initialStrikes, readStoredStrikes(testSessionId)),
+  );
+  const strikeCountRef = useRef<number>(strikeCount);
+
   const [isFullscreenExit, setIsFullscreenExit] = useState(false);
+  const [lastWarning, setLastWarning] = useState<AntiCheatWarning | null>(null);
+
+  const lastStrikeAtRef = useRef<number>(0);
+  const lastFullscreenWarnAtRef = useRef<number>(0);
+  const graceUntilRef = useRef<number>(0);
+  const isUnloadingRef = useRef<boolean>(false);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const visTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Sync upward if testSessionId or server-reported initialStrikes changes
+  useEffect(() => {
+    const merged = Math.max(initialStrikes, readStoredStrikes(testSessionId));
+    if (merged > strikeCountRef.current) {
+      strikeCountRef.current = merged;
+      setStrikeCount(merged);
+      writeStoredStrikes(testSessionId, merged);
+    }
+  }, [testSessionId, initialStrikes]);
+
+  const dismissWarning = useCallback(() => {
+    setLastWarning(null);
+  }, []);
 
   useEffect(() => {
-    if (!enabled || !testSessionId) return;
+    if (!enabled || !testSessionId) {
+      setIsFullscreenExit(false);
+      return;
+    }
 
-    const reportViolation = async (type: 'tab-switch' | 'focus-loss' | 'fullscreen-exit') => {
+    isUnloadingRef.current = false;
+    // Allow 2s for OS/browser fullscreen transition animations before flagging violations
+    graceUntilRef.current = Date.now() + 2000;
+
+    const recordStrike = async (type: 'tab-switch' | 'focus-loss') => {
+      if (isUnloadingRef.current || Date.now() < graceUntilRef.current) return;
       const now = Date.now();
-      if (now - lastViolation.current < 1500) return;
-      lastViolation.current = now;
+      if (now - lastStrikeAtRef.current < 2000) return;
+      lastStrikeAtRef.current = now;
 
-      const isFatal = type !== 'fullscreen-exit';
-      console.log(`[AntiCheat] Detected ${type}. Fatal: ${isFatal}`);
+      const next = strikeCountRef.current + 1;
+      strikeCountRef.current = next;
+      setStrikeCount(next);
+      writeStoredStrikes(testSessionId, next);
+      setLastWarning({ count: next, max: MAX_STRIKES, type });
 
-      if (isFatal) {
-        setFatalStrike((prev: number) => {
-          const next = prev + 1;
-          emitViolation(next, true);
-          return next;
-        });
-      } else {
-        setIsFullscreenExit(true);
-        emitViolation(0, false);
-      }
+      const isFatal = next >= MAX_STRIKES;
 
-      async function emitViolation(count: number, isFatal: boolean) {
-        // Notify server via REST
-        try {
-          await studentApi.reportTabSwitch(testSessionId!);
-        } catch { }
-
-        // Notify server via Socket
+      try {
+        // Backend REST handler records strike in DB and broadcasts unified student_violation to admin_room
+        await studentApi.reportTabSwitch(testSessionId, type, isFatal);
+      } catch {
+        // Fallback to direct socket alert only if REST call failed
         const socket = getSocket();
         if (socket?.connected) {
-          console.log(`[AntiCheat] Emitting security_violation to server...`);
           socket.emit('security_violation', {
             testSessionId,
             violationType: type,
-            strikeCount: count,
+            strikeCount: next,
             isFatal,
-            timestamp: new Date()
+            timestamp: new Date(),
           });
-        } else {
-          console.warn('[AntiCheat] Socket not connected, could not emit violation');
         }
       }
     };
 
+    const reportFullscreenExit = () => {
+      if (isUnloadingRef.current || Date.now() < graceUntilRef.current) return;
+      const now = Date.now();
+      if (now - lastFullscreenWarnAtRef.current < 1500) return;
+      lastFullscreenWarnAtRef.current = now;
+
+      const socket = getSocket();
+      if (socket?.connected) {
+        socket.emit('security_violation', {
+          testSessionId,
+          violationType: 'fullscreen-exit',
+          strikeCount: strikeCountRef.current,
+          isFatal: false,
+          timestamp: new Date(),
+        });
+      }
+    };
+
     const handleVisibilityChange = () => {
-      if (document.hidden) reportViolation('tab-switch');
+      if (document.hidden) {
+        if (visTimerRef.current) clearTimeout(visTimerRef.current);
+        visTimerRef.current = setTimeout(() => {
+          if (!isUnloadingRef.current && document.hidden) {
+            void recordStrike('tab-switch');
+          }
+        }, 150);
+      } else {
+        isUnloadingRef.current = false;
+        if (visTimerRef.current) {
+          clearTimeout(visTimerRef.current);
+          visTimerRef.current = null;
+        }
+      }
     };
 
     const handleBlur = () => {
-      reportViolation('focus-loss');
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = setTimeout(() => {
+        // Ignore brief focus loss while FullscreenGuard is already covering the screen
+        // (e.g. clicking browser address-bar permission icon to enable fullscreen).
+        if (!isViewportOrApiFullscreen()) return;
+        if (!isUnloadingRef.current && (!document.hasFocus() || document.hidden)) {
+          void recordStrike('focus-loss');
+        }
+      }, 350);
     };
 
-    const handleFullscreenChange = () => {
-      if (!document.fullscreenElement) {
+    const handleFocus = () => {
+      isUnloadingRef.current = false;
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
+    };
+
+    const handleFullscreenCheck = () => {
+      if (!isViewportOrApiFullscreen()) {
+        if (Date.now() < graceUntilRef.current) return;
         setIsFullscreenExit(true);
-        reportViolation('fullscreen-exit');
+        reportFullscreenExit();
       } else {
         setIsFullscreenExit(false);
       }
     };
 
+    const handleUnloading = () => {
+      isUnloadingRef.current = true;
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      if (visTimerRef.current) clearTimeout(visTimerRef.current);
+    };
+
+    const handlePageShow = () => {
+      isUnloadingRef.current = false;
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleBlur);
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('beforeunload', handleUnloading);
+    window.addEventListener('pagehide', handleUnloading);
+    window.addEventListener('pageshow', handlePageShow);
+    document.addEventListener('fullscreenchange', handleFullscreenCheck);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenCheck);
+    document.addEventListener('mozfullscreenchange', handleFullscreenCheck);
+    document.addEventListener('MSFullscreenChange', handleFullscreenCheck);
+    window.addEventListener('resize', handleFullscreenCheck);
 
     return () => {
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      if (visTimerRef.current) clearTimeout(visTimerRef.current);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleBlur);
-      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('beforeunload', handleUnloading);
+      window.removeEventListener('pagehide', handleUnloading);
+      window.removeEventListener('pageshow', handlePageShow);
+      document.removeEventListener('fullscreenchange', handleFullscreenCheck);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenCheck);
+      document.removeEventListener('mozfullscreenchange', handleFullscreenCheck);
+      document.removeEventListener('MSFullscreenChange', handleFullscreenCheck);
+      window.removeEventListener('resize', handleFullscreenCheck);
     };
   }, [testSessionId, enabled]);
 
-  return { fatalStrike, isFullscreenExit };
+  return {
+    strikeCount,
+    maxStrikes: MAX_STRIKES,
+    isExpelledByStrikes: strikeCount >= MAX_STRIKES,
+    isFullscreenExit,
+    lastWarning,
+    dismissWarning,
+  };
 }

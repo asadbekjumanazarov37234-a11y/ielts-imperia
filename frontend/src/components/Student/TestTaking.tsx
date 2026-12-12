@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AlertTriangle, WifiOff } from 'lucide-react';
 import { useTest } from '../../context/TestContext';
 import { SS_PIN, SS_ANSWERS, SS_RULES_ACCEPTED } from '../../context/TestContext';
 import { useAntiCheat } from '../../hooks/useAntiCheat';
@@ -15,15 +16,44 @@ import TestRulesModal from './TestRulesModal';
 import ExpulsionOverlay from './ExpulsionOverlay';
 import { ClientExercise, ClientPracticeQuestion, SubmitAnswer } from '../../types';
 
+function getExerciseAnswerKeys(ex: ClientExercise): string[] {
+  const hasInlineMarkers = !!ex.passage && /\[\d+\]/.test(ex.passage);
+  const keys: string[] = [];
+  for (const q of ex.questions || []) {
+    const source = (ex.type === 'sentence_transformation' ? q.prompt : undefined) || q.text || '';
+    const blankCount = source.split('___').length - 1;
+    const isMulti =
+      (ex.type === 'sentence_transformation' && blankCount > 1) ||
+      (ex.type === 'gap_fill' && !hasInlineMarkers && blankCount > 1);
+    if (isMulti) {
+      for (let b = 0; b < blankCount; b++) {
+        keys.push(`${ex.id}_${q.id}_b${b}`);
+      }
+    } else {
+      keys.push(`${ex.id}_${q.id}`);
+    }
+  }
+  return keys;
+}
+
 export default function TestTaking() {
-  const { phase, testSessionId, currentSection, title, sections, setAnswer, answers, getAllAnswers, goToNextSection, completeTest, initTest, reset, serverTime } = useTest();
+  const {
+    phase, testSessionId, currentSection, title, sections, initialStrikes,
+    setAnswer, answers, getAllAnswers, goToNextSection, completeTest, initTest, reset, serverTime,
+  } = useTest();
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const expelledRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const acceptingRulesRef = useRef(false);
+  const startingSectionRef = useRef(false);
   const [isExpelled, setIsExpelled] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [rejoinError, setRejoinError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [autosaveFailed, setAutosaveFailed] = useState(false);
   const [currentExerciseIdx, setCurrentExerciseIdx] = useState(0);
   const [flaggedExercises, setFlaggedExercises] = useState<Set<number>>(new Set());
   const [pendingSection, setPendingSection] = useState<import('../../types').CurrentSection | null>(null);
@@ -41,17 +71,14 @@ export default function TestTaking() {
     }
   });
 
-  const { fatalStrike, isFullscreenExit } = useAntiCheat(testSessionId, phase === 'in-section' && rulesAccepted && !isExpelled && !pendingSection);
+  const antiCheatEnabled = phase === 'in-section' && rulesAccepted && !isExpelled && !pendingSection;
+  const {
+    isExpelledByStrikes,
+    lastWarning,
+    dismissWarning,
+  } = useAntiCheat(testSessionId, antiCheatEnabled, initialStrikes);
 
-  const handleAcceptRules = () => {
-    try {
-      sessionStorage.setItem(SS_RULES_ACCEPTED, 'true');
-    } catch {}
-    setRulesAccepted(true);
-    enterFullscreen();
-  };
-
-  const enterFullscreen = () => {
+  const enterFullscreen = useCallback((): Promise<void> => {
     const el = document.documentElement as HTMLElement & {
       webkitRequestFullscreen?: () => Promise<void>;
       mozRequestFullScreen?: () => Promise<void>;
@@ -59,12 +86,76 @@ export default function TestTaking() {
     };
     const req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
     if (req) {
-      req.call(el).catch(err => {
-        // Silently ignore — FullscreenGuard handles the error UI
+      return req.call(el).catch(err => {
         console.warn('[TestTaking] Fullscreen request failed:', err?.message || err);
       });
     }
+    return Promise.resolve();
+  }, []);
+
+  const handleAcceptRules = () => {
+    if (acceptingRulesRef.current) return;
+    acceptingRulesRef.current = true;
+    try {
+      sessionStorage.setItem(SS_RULES_ACCEPTED, 'true');
+    } catch {}
+    // Request fullscreen synchronously inside the click gesture and wait briefly so
+    // FullscreenGuard sees fullscreen active immediately upon rules acceptance.
+    const fsPromise = enterFullscreen();
+    void Promise.race([
+      fsPromise,
+      new Promise<void>(resolve => setTimeout(resolve, 600)),
+    ]).finally(() => {
+      setRulesAccepted(true);
+    });
   };
+
+  // Track browser online/offline status
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  const attemptRejoin = useCallback((savedPin: string) => {
+    setRestoring(true);
+    setRejoinError(null);
+    studentApi.joinTest(savedPin)
+      .then(res => {
+        const data = res.data.data;
+        if (data?.autoSubmitted) {
+          try {
+            sessionStorage.removeItem(SS_PIN);
+            sessionStorage.removeItem(SS_ANSWERS);
+            sessionStorage.removeItem(SS_RULES_ACCEPTED);
+          } catch {}
+          navigate(data.resultId ? `/student/results/${data.resultId}` : '/student/results', { replace: true });
+          return;
+        }
+        initTest(data);
+      })
+      .catch((err: unknown) => {
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status && status >= 400 && status < 500) {
+          // Test genuinely ended / deactivated / max attempts reached
+          try {
+            sessionStorage.removeItem(SS_PIN);
+            sessionStorage.removeItem(SS_ANSWERS);
+            sessionStorage.removeItem(SS_RULES_ACCEPTED);
+          } catch {}
+          navigate('/student');
+          return;
+        }
+        // Temporary network or 5xx error — preserve saved answers and offer instant retry
+        setRejoinError('Serverga qayta ulanib bo\'lmadi. Internet aloqasini tekshirib, qayta urinib ko\'ring.');
+      })
+      .finally(() => setRestoring(false));
+  }, [initTest, navigate]);
 
   // ── Auto-rejoin on refresh ──────────────────────────────────────────────────
   useEffect(() => {
@@ -76,31 +167,25 @@ export default function TestTaking() {
       return () => clearTimeout(timer);
     }
 
-    setRestoring(true);
-    studentApi.joinTest(savedPin)
-      .then(res => {
-        initTest(res.data.data);
-        // Stay on /student/test — no navigation needed
-      })
-      .catch(() => {
-        // Session expired or test ended — clear and go to dashboard
-        try {
-          sessionStorage.removeItem(SS_PIN);
-          sessionStorage.removeItem(SS_ANSWERS);
-          sessionStorage.removeItem(SS_RULES_ACCEPTED);
-        } catch { }
-        navigate('/student');
-      })
-      .finally(() => setRestoring(false));
+    attemptRejoin(savedPin);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, testSessionId]);
 
   useEffect(() => {
     if (!testSessionId) return;
     const socket = connectSocket();
-    socket.emit('join_test_room', testSessionId);
-    const interval = setInterval(() => socket.emit('heartbeat', { testSessionId }), 15000);
-    return () => clearInterval(interval);
+    const joinRoom = () => socket.emit('join_test_room', testSessionId);
+    socket.on('connect', joinRoom);
+    if (socket.connected) joinRoom();
+
+    const interval = setInterval(() => {
+      if (socket.connected) socket.emit('heartbeat', { testSessionId });
+    }, 15000);
+
+    return () => {
+      socket.off('connect', joinRoom);
+      clearInterval(interval);
+    };
   }, [testSessionId]);
 
   // Reset exercise index and flags when section changes
@@ -119,6 +204,7 @@ export default function TestTaking() {
   };
 
   const handleAnswer = useCallback((answer: SubmitAnswer) => {
+    dirtyRef.current = true;
     setAnswer(answer.questionId, answer);
   }, [setAnswer]);
 
@@ -126,27 +212,26 @@ export default function TestTaking() {
     if (!testSessionId || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       const ord = currentSection?.sectionOrder ?? 1;
       const hasNext = sections.some(s => s.sectionOrder > ord);
       if (hasNext) {
-        const res = await studentApi.advanceSection(testSessionId, getAllAnswers());
+        const res = await studentApi.advanceSection(testSessionId, getAllAnswers(), ord);
+        dirtyRef.current = false;
         const nextData = res.data.data;
-        // Attach timeAllocated from sections config for the modal
         const nextConfig = sections.find(s => s.sectionOrder === nextData?.sectionOrder);
         if (nextData && nextConfig) nextData.timeAllocated = nextConfig.timeAllocated;
-        // Show break modal instead of jumping directly
         setPendingSection(nextData);
         return;
       } else {
         const res = await studentApi.submitTest(testSessionId, getAllAnswers());
-        // Test fully complete — clear session restore data
+        dirtyRef.current = false;
         try {
           sessionStorage.removeItem(SS_PIN);
           sessionStorage.removeItem(SS_ANSWERS);
           sessionStorage.removeItem(SS_RULES_ACCEPTED);
-        } catch { }
-        // Mark test as completed so StudentPage exits full-screen mode before navigating
+        } catch {}
         completeTest();
         if (res?.data?.data?.id) {
           navigate(`/student/results/${res.data.data.id}`, { replace: true });
@@ -166,7 +251,7 @@ export default function TestTaking() {
           sessionStorage.removeItem(SS_PIN);
           sessionStorage.removeItem(SS_ANSWERS);
           sessionStorage.removeItem(SS_RULES_ACCEPTED);
-        } catch { }
+        } catch {}
         navigate('/student/results', { replace: true });
         return;
       }
@@ -178,58 +263,90 @@ export default function TestTaking() {
       submittingRef.current = false;
       setSubmitting(false);
     }
-  }, [testSessionId, currentSection, sections, getAllAnswers, goToNextSection, completeTest, navigate]);
+  }, [testSessionId, currentSection, sections, getAllAnswers, completeTest, navigate]);
 
-  // Handle immediate expulsion (Zero-Tolerance)
+  // Handle expulsion on 3rd strike
   const handleExpulsion = useCallback(async () => {
     if (expelledRef.current || !testSessionId) return;
     expelledRef.current = true;
     setIsExpelled(true);
 
     try {
-      // 1. Submit everything to backend as is (marking it as finished/expelled)
       await studentApi.submitTest(testSessionId, getAllAnswers());
     } catch (e) {
       console.warn('Expulsion submission failed:', e);
     } finally {
-      // 2. Clear all local session data
-      try {
-        sessionStorage.removeItem(SS_RULES_ACCEPTED);
-      } catch {}
       reset();
-      // 3. Stay on this page — the ExpulsionOverlay will block everything
     }
   }, [testSessionId, getAllAnswers, reset]);
 
-  // Handle immediate expulsion (Fatal violations only: Tab switch, App switch)
   useEffect(() => {
-    if (rulesAccepted && fatalStrike >= 1 && !isExpelled) {
-      handleExpulsion();
+    if (rulesAccepted && isExpelledByStrikes && !isExpelled) {
+      void handleExpulsion();
     }
-  }, [fatalStrike, rulesAccepted, isExpelled, handleExpulsion]);
+  }, [isExpelledByStrikes, rulesAccepted, isExpelled, handleExpulsion]);
 
-  // ── Autosave to server every 10 seconds ────────────────────────────────────
+  // ── Autosave to server every 10 seconds when dirty ─────────────────────────
   useEffect(() => {
     if (!testSessionId || phase !== 'in-section') return;
     const interval = setInterval(() => {
-      studentApi.saveAnswers(testSessionId, getAllAnswers()).catch(e => console.warn('Autosave failed:', e));
+      if (!dirtyRef.current) return;
+      studentApi.saveAnswers(testSessionId, getAllAnswers())
+        .then(() => {
+          dirtyRef.current = false;
+          setAutosaveFailed(false);
+        })
+        .catch(e => {
+          console.warn('Autosave failed:', e);
+          setAutosaveFailed(true);
+        });
     }, 10000);
     return () => clearInterval(interval);
   }, [testSessionId, getAllAnswers, phase]);
 
   // ── Start the pending section (after break) ────────────────────────────────
-  const handleStartPendingSection = useCallback(() => {
-    if (!pendingSection) return;
-    goToNextSection(pendingSection);
-    setPendingSection(null);
-    // Re-enter fullscreen after the section transition modal closes
-    // Small delay to let the DOM settle before requesting fullscreen
-    setTimeout(() => {
-      if (!document.fullscreenElement) {
-        enterFullscreen();
+  const handleStartPendingSection = useCallback(async () => {
+    if (!pendingSection || !testSessionId || startingSectionRef.current) return;
+    startingSectionRef.current = true;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      mozFullScreenElement?: Element | null;
+      msFullscreenElement?: Element | null;
+    };
+    const hasFullscreen = !!(
+      doc.fullscreenElement ||
+      doc.webkitFullscreenElement ||
+      doc.mozFullScreenElement ||
+      doc.msFullscreenElement
+    );
+    // Trigger fullscreen synchronously inside click gesture before awaiting network
+    if (!hasFullscreen) {
+      void enterFullscreen();
+    }
+    let updatedSection = pendingSection;
+    try {
+      const res = await studentApi.confirmSection(testSessionId);
+      const timing = res.data?.data;
+      if (timing?.deadline) {
+        updatedSection = {
+          ...pendingSection,
+          deadline: timing.deadline,
+          serverTime: timing.serverTime ?? pendingSection.serverTime,
+        };
       }
-    }, 300);
-  }, [pendingSection, goToNextSection]);
+    } catch (err) {
+      console.warn('[TestTaking] confirmSection failed, continuing with original deadline:', err);
+    } finally {
+      startingSectionRef.current = false;
+    }
+    goToNextSection(updatedSection);
+    setPendingSection(null);
+  }, [pendingSection, testSessionId, goToNextSection, enterFullscreen]);
+
+  // Expulsion overlay MUST render before null guards
+  if (isExpelled) {
+    return <ExpulsionOverlay />;
+  }
 
   // ── Spinner while restoring ─────────────────────────────────────────────────
   if (restoring) {
@@ -247,6 +364,40 @@ export default function TestTaking() {
   }
 
   if (!currentSection || !testSessionId) {
+    if (rejoinError) {
+      const savedPin = sessionStorage.getItem(SS_PIN);
+      return (
+        <div className="h-screen flex items-center justify-center bg-[#FDFDFD] dark:bg-gray-950 p-6">
+          <div className="max-w-sm w-full bg-white dark:bg-gray-900 rounded-3xl p-7 shadow-2xl text-center space-y-5">
+            <div className="w-14 h-14 rounded-2xl bg-amber-100 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+              <WifiOff className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-black text-gray-900 dark:text-white">Ulanishda uzilish</h2>
+              <p className="text-sm text-gray-500 dark:text-gray-400">{rejoinError}</p>
+            </div>
+            <div className="flex flex-col gap-2.5">
+              {savedPin && (
+                <button
+                  type="button"
+                  onClick={() => attemptRejoin(savedPin)}
+                  className="w-full py-3 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm transition-colors"
+                >
+                  Qayta ulanish
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => navigate('/student')}
+                className="w-full py-2.5 rounded-2xl bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 font-semibold text-sm hover:opacity-80 transition-opacity"
+              >
+                Bosh sahifaga qaytish
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return null;
   }
 
@@ -255,29 +406,28 @@ export default function TestTaking() {
   const practiceQuestions = (isPracticeTest ? (currentSection.questions ?? []) : []) as ClientPracticeQuestion[];
   const currentExercise = !isPracticeTest ? exercises[currentExerciseIdx] : null;
 
-  // Count answered questions
-  const allQuestionIds = isPracticeTest
+  // Count answered questions accurately (handles multi-blank & ignores cleared empty strings)
+  const exerciseQuestionKeys = exercises.map(ex => getExerciseAnswerKeys(ex));
+  const allQuestionKeys = isPracticeTest
     ? practiceQuestions.map(q => q.id)
-    : exercises.flatMap(ex => ex.questions.map(q => `${ex.id}_${q.id}`));
-  const answeredCount = allQuestionIds.filter(id => answers[id]).length;
-  const totalCount = allQuestionIds.length;
+    : exerciseQuestionKeys.flat();
+
+  const isKeyAnswered = (key: string) => Boolean(answers[key]?.selectedAnswer?.trim());
+  const answeredCount = allQuestionKeys.filter(isKeyAnswered).length;
+  const totalCount = allQuestionKeys.length;
 
   const isLast = !sections.some(s => s.sectionOrder > currentSection.sectionOrder);
+  const timerPaused = !rulesAccepted || !!pendingSection || isExpelled || submitting;
 
   const subjectBadge = currentSection.subject === 'GRAMMAR'
     ? 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300'
     : 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300';
 
-  // Count answered per exercise for the part buttons (only for EXERCISE sections)
-  const exerciseAnsweredCounts = exercises.map(ex => {
-    const ids = ex.questions.map(q => `${ex.id}_${q.id}`);
-    return ids.filter(id => answers[id]).length;
-  });
+  const exerciseAnsweredCounts = exerciseQuestionKeys.map(keys => keys.filter(isKeyAnswered).length);
+  const exerciseTotalCounts = exerciseQuestionKeys.map(keys => keys.length);
 
   return (
     <div className="h-screen flex flex-col bg-[#FDFDFD] dark:bg-gray-950 transition-colors font-sans overflow-hidden">
-      {isExpelled && <ExpulsionOverlay />}
-
       {!rulesAccepted && (
         <TestRulesModal
           title={title}
@@ -286,9 +436,55 @@ export default function TestTaking() {
       )}
 
       <FullscreenGuard
-        isEnabled={(phase === 'in-section' && rulesAccepted && !isExpelled && !pendingSection) || (isFullscreenExit && !pendingSection)}
-        onEnterFullscreen={enterFullscreen}
+        isEnabled={phase === 'in-section' && rulesAccepted && !isExpelled && !pendingSection}
       />
+
+      {/* Anti-cheat Warning Modal (Strikes 1 & 2) */}
+      {lastWarning && !isExpelledByStrikes && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4">
+          <div className="max-w-md w-full bg-white dark:bg-gray-900 rounded-3xl p-7 shadow-[0_24px_60px_-12px_rgba(245,158,11,0.35)] text-center space-y-5">
+            <div className="w-16 h-16 rounded-2xl bg-amber-100 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-8 h-8" strokeWidth={2.2} />
+            </div>
+            <div className="space-y-2">
+              <span className="inline-block px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-xs font-black uppercase tracking-wider">
+                Ogohlantirish {lastWarning.count} / {lastWarning.max}
+              </span>
+              <h3 className="text-xl font-black text-gray-900 dark:text-white">
+                {lastWarning.type === 'tab-switch' ? 'Boshqa oynaga o\'tish aniqlandi' : 'Test oynasidan fokus yo\'qoldi'}
+              </h3>
+              <p className="text-sm text-gray-600 dark:text-gray-400 leading-relaxed">
+                Test davomida boshqa oyna yoki ilovaga o&apos;tish taqiqlanadi.{' '}
+                <strong className="text-red-600 dark:text-red-400">
+                  Yana {lastWarning.max - lastWarning.count} marta qoidabuzarlik qilsangiz, testdan chetlatilasiz!
+                </strong>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                dismissWarning();
+                if (!document.fullscreenElement) enterFullscreen();
+              }}
+              className="w-full py-3.5 rounded-2xl bg-gray-900 dark:bg-white text-white dark:text-gray-900 font-bold text-sm hover:opacity-90 transition-all shadow-lg"
+            >
+              Tushundim, testga qaytish
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Offline / Autosave Warning Banner */}
+      {(!isOnline || autosaveFailed) && (
+        <div className="flex-shrink-0 bg-amber-500 text-white px-4 py-1.5 text-xs font-bold flex items-center justify-center gap-2 z-50">
+          <WifiOff className="w-3.5 h-3.5 flex-shrink-0" />
+          <span>
+            {!isOnline
+              ? 'Internet aloqasi uzildi. Javoblar qurilmada saqlanmoqda, aloqa tiklangach serverga yuboriladi.'
+              : 'Javoblarni serverga avtomatik saqlashda xatolik. Internetni tekshiring.'}
+          </span>
+        </div>
+      )}
 
       {/* Header */}
       <div className="flex-shrink-0 bg-white dark:bg-gray-900 border-b border-gray-100 dark:border-gray-800 px-6 py-4 z-50">
@@ -333,7 +529,12 @@ export default function TestTaking() {
               {isLast ? 'Tugatish' : 'Tashlab o\'tish'}
             </button>
 
-            <Timer deadline={currentSection.deadline} onExpire={submitSection} serverTime={serverTime} />
+            <Timer
+              deadline={currentSection.deadline}
+              onExpire={submitSection}
+              serverTime={serverTime}
+              paused={timerPaused}
+            />
           </div>
         </div>
       </div>
@@ -374,7 +575,7 @@ export default function TestTaking() {
             <div className="flex items-center gap-1.5 min-w-max mx-auto w-fit">
               {exercises.map((ex, i) => {
                 const answered = exerciseAnsweredCounts[i];
-                const total = ex.questions.length;
+                const total = exerciseTotalCounts[i];
                 const isCurrent = i === currentExerciseIdx;
                 const isComplete = answered === total && total > 0;
                 const isFlaggedPart = flaggedExercises.has(i);
@@ -428,13 +629,13 @@ export default function TestTaking() {
                   {currentExerciseIdx + 1} / {exercises.length} part
                 </span>
                 <span className="text-[10px] font-semibold text-gray-400 dark:text-gray-500">
-                  {exerciseAnsweredCounts.reduce((a, b) => a + b, 0)} / {exercises.reduce((a, ex) => a + ex.questions.length, 0)} answered
+                  {answeredCount} / {totalCount} answered
                 </span>
               </div>
               <div className="h-1.5 bg-gray-100 dark:bg-gray-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#E31E24] rounded-full transition-all duration-300"
-                  style={{ width: `${((currentExerciseIdx + 1) / exercises.length) * 100}%` }}
+                  style={{ width: `${exercises.length > 0 ? ((currentExerciseIdx + 1) / exercises.length) * 100 : 0}%` }}
                 />
               </div>
             </div>
@@ -466,17 +667,27 @@ export default function TestTaking() {
           section={pendingSection}
           sectionNumber={pendingSection.sectionOrder}
           totalSections={sections.length}
-          onStart={handleStartPendingSection}
+          onStart={() => void handleStartPendingSection()}
         />
       )}
 
       {/* Submit Error Toast */}
       {submitError && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-3 bg-red-600 text-white px-5 py-3 rounded-2xl shadow-2xl max-w-sm w-[90%]">
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-3 bg-red-600 text-white px-5 py-3 rounded-2xl shadow-2xl max-w-md w-[92%]">
           <svg className="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
           </svg>
           <p className="text-sm font-semibold flex-1">{submitError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setSubmitError(null);
+              void submitSection();
+            }}
+            className="px-3 py-1 rounded-xl bg-white/20 hover:bg-white/30 text-xs font-bold whitespace-nowrap transition-colors"
+          >
+            Qayta yuborish
+          </button>
           <button onClick={() => setSubmitError(null)} className="text-white/70 hover:text-white transition-colors flex-shrink-0">
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
@@ -499,7 +710,7 @@ export default function TestTaking() {
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-sm font-bold text-gray-800 dark:text-gray-200">Tungi rejim</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">Ko'zni toliqtirmaslik uchun</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">Ko&apos;zni toliqtirmaslik uchun</p>
                 </div>
                 <button
                   onClick={() => document.documentElement.classList.toggle('dark')}
@@ -512,8 +723,8 @@ export default function TestTaking() {
               {/* Font Size Toggle */}
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-bold text-gray-800 dark:text-gray-200">Matn o'lchami</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">O'qishga oson bo'lishi uchun</p>
+                  <p className="text-sm font-bold text-gray-800 dark:text-gray-200">Matn o&apos;lchami</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">O&apos;qishga oson bo&apos;lishi uchun</p>
                 </div>
                 <div className="flex bg-gray-100 dark:bg-gray-800 rounded-lg p-1 gap-1 w-24">
                   <button
@@ -532,16 +743,13 @@ export default function TestTaking() {
               </div>
 
               <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
-                {/* Fullscreen Toggle */}
+                {/* Enter Fullscreen only (cannot exit fullscreen during active exam) */}
                 <button
-                  onClick={() => {
-                    if (!document.fullscreenElement) document.documentElement.requestFullscreen();
-                    else document.exitFullscreen();
-                  }}
+                  onClick={enterFullscreen}
                   className="w-full py-2.5 bg-gray-50 hover:bg-gray-100 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-xl text-sm font-bold transition-colors flex items-center justify-center gap-2"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" /></svg>
-                  To'liq ekran rejimi
+                  To&apos;liq ekranga o&apos;tish
                 </button>
               </div>
             </div>
@@ -564,14 +772,14 @@ export default function TestTaking() {
                 Diqqat!
               </h3>
               <p className="text-gray-600 dark:text-gray-400 leading-relaxed text-[15px]">
-                Siz ushbu bo'limni to'liq <b>{isLast ? 'tugatyapsiz' : 'o\'tkazib yuboryapsiz'}</b>! Bu bo'limga (qismga) qaytib kira olmaysiz. Barcha kerakli javoblarni belgilaganingizga ishonchingiz komilmi?
+                Siz ushbu bo&apos;limni to&apos;liq <b>{isLast ? 'tugatyapsiz' : 'o\'tkazib yuboryapsiz'}</b>! Bu bo&apos;limga (qismga) qaytib kira olmaysiz. Barcha kerakli javoblarni belgilaganingizga ishonchingiz komilmi?
               </p>
             </div>
             <div className="px-6 py-4 bg-gray-50 dark:bg-gray-900/50 flex gap-3 flex-row-reverse border-t border-gray-100 dark:border-gray-700">
               <button
                 onClick={() => {
                   setShowSkipModal(false);
-                  submitSection();
+                  void submitSection();
                 }}
                 className="flex-1 py-2.5 rounded-xl font-bold text-white bg-red-600 hover:bg-red-500 transition-colors shadow-lg shadow-red-500/30"
               >

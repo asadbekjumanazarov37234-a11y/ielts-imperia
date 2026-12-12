@@ -5,13 +5,14 @@ import { useServerSyncedTimer } from './useServerSyncedTimer';
  * Countdown timer hook.
  *
  * When `serverTime` is provided the timer corrects for client-clock drift
- * (see useServerSyncedTimer).  When it is omitted, behaviour is identical to
- * the original implementation (local Date.now() only).
+ * (see useServerSyncedTimer). When it is omitted, behaviour uses local Date.now().
+ * Expiry callback is suppressed while `paused` is true.
  */
 export function useTimer(
   deadlineISO: string,
   onExpire: () => void,
   serverTime?: string | null,
+  paused = false,
 ) {
   const onExpireRef = useRef(onExpire);
   onExpireRef.current = onExpire;
@@ -20,6 +21,7 @@ export function useTimer(
   const syncedMs = useServerSyncedTimer(
     serverTime != null ? deadlineISO : null,
     serverTime ?? null,
+    paused,
   );
 
   // --- legacy path (no serverTime) -----------------------------------------
@@ -31,7 +33,7 @@ export function useTimer(
   const [localSeconds, setLocalSeconds] = useState(getRemaining);
 
   useEffect(() => {
-    if (serverTime != null) return; // skip local ticker when synced
+    if (serverTime != null || paused) return; // skip local ticker when synced or paused
     const interval = setInterval(() => {
       const remaining = getRemaining();
       setLocalSeconds(remaining);
@@ -41,20 +43,26 @@ export function useTimer(
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [getRemaining, serverTime]);
+  }, [getRemaining, serverTime, paused]);
 
   // --- fire onExpire via synced path ----------------------------------------
   const firedRef = useRef(false);
+  const lastDeadlineRef = useRef(deadlineISO);
+  if (lastDeadlineRef.current !== deadlineISO) {
+    lastDeadlineRef.current = deadlineISO;
+    firedRef.current = false;
+  }
+
   useEffect(() => {
-    if (serverTime == null) return;
+    if (serverTime == null || paused || !deadlineISO) return;
     if (syncedMs === 0 && !firedRef.current) {
       firedRef.current = true;
       onExpireRef.current();
+    } else if (syncedMs > 0) {
+      firedRef.current = false;
     }
-    if (syncedMs > 0) firedRef.current = false;
-  }, [syncedMs, serverTime]);
+  }, [syncedMs, serverTime, paused, deadlineISO]);
 
-  // Pick whichever path is active
   const seconds =
     serverTime != null
       ? Math.floor(syncedMs / 1000)

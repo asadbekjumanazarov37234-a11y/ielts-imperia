@@ -10,28 +10,7 @@ import {
   buildClientPracticeQuestions,
 } from '../utils/questionLoader';
 import { validatePinAndGetSections } from './testService';
-
-// In-memory store for per-student answer maps during a test
-// Key: `${studentId}_${testSessionId}`, Value: { questionKey -> correctAnswer }
-const activeAnswerMaps = new Map<string, Record<string, string>>();
-
-function mapKey(studentId: string, testSessionId: string) {
-  return `${studentId}_${testSessionId}`;
-}
-
-export function storeAnswerMap(studentId: string, testSessionId: string, map: Record<string, string>): void {
-  const key = mapKey(studentId, testSessionId);
-  const existing = activeAnswerMaps.get(key) || {};
-  activeAnswerMaps.set(key, { ...existing, ...map });
-}
-
-export function getAnswerMap(studentId: string, testSessionId: string): Record<string, string> {
-  return activeAnswerMaps.get(mapKey(studentId, testSessionId)) || {};
-}
-
-export function clearAnswerMap(studentId: string, testSessionId: string): void {
-  activeAnswerMaps.delete(mapKey(studentId, testSessionId));
-}
+import { submitTest } from './resultService';
 
 // ─── Join Test ────────────────────────────────────────────────────────────────
 
@@ -64,6 +43,7 @@ export async function joinTest(studentId: string, pin: string) {
         testSessionId: session.id,
         title: session.title,
         serverTime: new Date().toISOString(),
+        tabSwitchCount: existing.tabSwitchCount,
         sections: sections.map(s => ({
           subject: s.subject,
           sectionType: (s as unknown as { sectionType?: string }).sectionType || 'EXERCISE',
@@ -84,8 +64,27 @@ export async function joinTest(studentId: string, pin: string) {
           answers: JSON.parse(existing.answers || '[]'),
         },
       };
+    } else if (isExpired) {
+      // Preserve and grade saved work when a session expired before rejoin
+      try {
+        const autoResult = await submitTest(studentId, existing.testSessionId, []);
+        if (existing.testSessionId === session.id && autoResult) {
+          return {
+            autoSubmitted: true,
+            resultId: autoResult.id,
+            testSessionId: session.id,
+            title: session.title,
+          };
+        }
+      } catch (err) {
+        console.warn('[JoinTest] Auto-submit of expired session failed, deactivating:', err);
+        await prisma.activeSession.update({
+          where: { id: existing.id },
+          data: { isActive: false },
+        });
+      }
     } else {
-      // Automatically close the old session (either expired or from another test)
+      // Switching to a different test: close the previous active session
       await prisma.activeSession.update({
         where: { id: existing.id },
         data: { isActive: false },
@@ -104,7 +103,6 @@ export async function joinTest(studentId: string, pin: string) {
   // Select random exercises/questions for ALL sections upfront
   const selectedExercisesMap: Record<string, string[]> = {};
   const selectedQuestionsMap: Record<string, string[]> = {};
-  const allAnswerMaps: Record<string, string> = {};
   const globalUsedIds = new Set<string>();
 
   for (const sec of sections) {
@@ -120,9 +118,6 @@ export async function joinTest(studentId: string, pin: string) {
 
       selectedExercisesMap[String(sec.sectionOrder)] = selected.map(q => q.id);
       selected.forEach(q => globalUsedIds.add(q.id));
-
-      const { answerMap } = buildClientPracticeQuestions(selected);
-      Object.assign(allAnswerMaps, answerMap);
     } else {
       // Regular exercise section
       let pool;
@@ -147,23 +142,29 @@ export async function joinTest(studentId: string, pin: string) {
         allowedQuestions = [];
 
         for (const ex of shuffled) {
-          selected.push(ex);
-          globalUsedIds.add(ex.id);
+          const addedForEx: string[] = [];
 
           for (const q of ex.questions) {
-            let pts = 1;
-            const blankCount = (q.text || '').split('___').length - 1;
             const anyQ = q as Record<string, unknown>;
+            const blankSource = (ex.type === 'sentence_transformation' ? (anyQ.prompt as string | undefined) : undefined) || q.text || '';
+            const blankCount = blankSource.split('___').length - 1;
+            let pts = 1;
             if (blankCount > 1 && Array.isArray(anyQ.answers) && anyQ.answers.length > 1) {
               pts = blankCount;
             }
 
             if (currentQCount + pts <= targetQuestionCount) {
-              allowedQuestions.push(`${ex.id}_${q.id}`);
+              addedForEx.push(`${ex.id}_${q.id}`);
               currentQCount += pts;
             }
 
             if (currentQCount === targetQuestionCount) break;
+          }
+
+          if (addedForEx.length > 0) {
+            selected.push(ex);
+            globalUsedIds.add(ex.id);
+            allowedQuestions.push(...addedForEx);
           }
 
           if (currentQCount === targetQuestionCount) break;
@@ -175,14 +176,8 @@ export async function joinTest(studentId: string, pin: string) {
       }
 
       selectedExercisesMap[String(sec.sectionOrder)] = selected.map(e => e.id);
-
-      const { answerMap } = buildClientExercises(selected, allowedQuestions);
-      Object.assign(allAnswerMaps, answerMap);
     }
   }
-
-  // Store all answer maps for this student+test
-  storeAnswerMap(studentId, session.id, allAnswerMaps);
 
   const firstSection = sections[0];
   const sectionDeadline = new Date(Date.now() + firstSection.timeAllocated * 60 * 1000);
@@ -211,6 +206,7 @@ export async function joinTest(studentId: string, pin: string) {
     testSessionId: session.id,
     title: session.title,
     serverTime: new Date().toISOString(),
+    tabSwitchCount: 0,
     sections: sections.map(s => ({
       subject: s.subject,
       sectionType: (s as unknown as { sectionType?: string }).sectionType || 'EXERCISE',
@@ -234,7 +230,12 @@ export async function joinTest(studentId: string, pin: string) {
 
 // ─── Advance to next section ──────────────────────────────────────────────────
 
-export async function advanceSection(studentId: string, testSessionId: string, currentAnswers: SubmitAnswer[]) {
+export async function advanceSection(
+  studentId: string,
+  testSessionId: string,
+  currentAnswers: SubmitAnswer[],
+  expectedSectionOrder?: number
+) {
   const activeSession = await prisma.activeSession.findFirst({
     where: { studentId, testSessionId, isActive: true },
   });
@@ -243,7 +244,10 @@ export async function advanceSection(studentId: string, testSessionId: string, c
   // Save progress: merge current answers into DB
   const existingAnswers: SubmitAnswer[] = JSON.parse(activeSession.answers || '[]');
   const newAnswersMap = new Map(existingAnswers.map(a => [a.questionId, a]));
-  currentAnswers.forEach(a => newAnswersMap.set(a.questionId, a));
+  currentAnswers.forEach(a => {
+    if (a.selectedAnswer.trim() === '') newAnswersMap.delete(a.questionId);
+    else newAnswersMap.set(a.questionId, a);
+  });
   const mergedAnswers = Array.from(newAnswersMap.values());
 
   const allSections = await prisma.testSection.findMany({
@@ -251,28 +255,76 @@ export async function advanceSection(studentId: string, testSessionId: string, c
     orderBy: { sectionOrder: 'asc' },
   });
 
+  // Idempotent guard: if the session already advanced past expectedSectionOrder (e.g. concurrent retry/timer race),
+  // save merged answers without advancing a second time and return the current section.
+  if (expectedSectionOrder !== undefined && activeSession.sectionOrder !== expectedSectionOrder) {
+    await prisma.activeSession.update({
+      where: { id: activeSession.id },
+      data: { answers: JSON.stringify(mergedAnswers), lastActive: new Date() },
+    });
+    const currentSec = allSections.find(s => s.sectionOrder === activeSession.sectionOrder);
+    if (!currentSec) throw new Error('Active section not found');
+    const selectedExercisesMap: Record<string, string[]> = JSON.parse(activeSession.selectedExercises);
+    const selectedQuestionsMap: Record<string, string[]> = JSON.parse((activeSession as any).selectedQuestions || '{}');
+    const exerciseIds = selectedExercisesMap[String(currentSec.sectionOrder)] || [];
+    const allowedQuestions = selectedQuestionsMap[String(currentSec.sectionOrder)];
+    const secType = (currentSec as unknown as { sectionType?: string }).sectionType || 'EXERCISE';
+    const content = getClientContentForSection(currentSec, exerciseIds, allowedQuestions);
+    return {
+      subject: currentSec.subject,
+      sectionType: secType,
+      sectionOrder: currentSec.sectionOrder,
+      deadline: activeSession.sectionDeadline,
+      serverTime: new Date().toISOString(),
+      ...(secType === 'PRACTICE_TEST' ? { questions: content } : { exercises: content }),
+    };
+  }
+
   const nextSection = allSections.find(s => s.sectionOrder > activeSession.sectionOrder);
 
   if (!nextSection) {
-    // No more sections — session ended
-    await prisma.activeSession.update({
-      where: { id: activeSession.id },
-      data: { isActive: false, answers: JSON.stringify(mergedAnswers) },
-    });
-    return null;
+    throw new Error('No next section available');
   }
 
   const sectionDeadline = new Date(Date.now() + nextSection.timeAllocated * 60 * 1000);
 
-  await prisma.activeSession.update({
-    where: { id: activeSession.id },
+  // Atomic conditional update prevents concurrent calls from double-advancing past a section
+  const updated = await prisma.activeSession.updateMany({
+    where: {
+      id: activeSession.id,
+      sectionOrder: activeSession.sectionOrder,
+      isActive: true,
+    },
     data: {
       currentSubject: nextSection.subject as SectionSubject,
       sectionOrder: nextSection.sectionOrder,
       sectionDeadline,
       answers: JSON.stringify(mergedAnswers),
+      lastActive: new Date(),
     },
   });
+
+  if (updated.count === 0) {
+    const refreshed = await prisma.activeSession.findFirst({
+      where: { id: activeSession.id, isActive: true },
+    });
+    if (!refreshed) throw new Error('No active session found');
+    const currentSec = allSections.find(s => s.sectionOrder === refreshed.sectionOrder) || nextSection;
+    const selectedExercisesMap: Record<string, string[]> = JSON.parse(refreshed.selectedExercises);
+    const selectedQuestionsMap: Record<string, string[]> = JSON.parse((refreshed as any).selectedQuestions || '{}');
+    const exerciseIds = selectedExercisesMap[String(currentSec.sectionOrder)] || [];
+    const allowedQuestions = selectedQuestionsMap[String(currentSec.sectionOrder)];
+    const secType = (currentSec as unknown as { sectionType?: string }).sectionType || 'EXERCISE';
+    const content = getClientContentForSection(currentSec, exerciseIds, allowedQuestions);
+    return {
+      subject: currentSec.subject,
+      sectionType: secType,
+      sectionOrder: currentSec.sectionOrder,
+      deadline: refreshed.sectionDeadline,
+      serverTime: new Date().toISOString(),
+      ...(secType === 'PRACTICE_TEST' ? { questions: content } : { exercises: content }),
+    };
+  }
 
   // Get pre-selected exercise/question IDs for this section
   const selectedExercisesMap: Record<string, string[]> = JSON.parse(activeSession.selectedExercises);
@@ -345,6 +397,39 @@ export async function recordTabSwitch(studentId: string, testSessionId: string):
   return session?.tabSwitchCount || 0;
 }
 
+export async function confirmSectionStart(studentId: string, testSessionId: string) {
+  const activeSession = await prisma.activeSession.findFirst({
+    where: { studentId, testSessionId, isActive: true },
+  });
+  if (!activeSession) throw new Error('No active session found');
+
+  const section = await prisma.testSection.findFirst({
+    where: { testSessionId, sectionOrder: activeSession.sectionOrder },
+  });
+  if (!section) throw new Error('Section not found');
+
+  const startedAtMs = activeSession.sectionDeadline.getTime() - section.timeAllocated * 60 * 1000;
+  const elapsedSinceSectionAdvanceMs = Date.now() - startedAtMs;
+
+  // Only reset the deadline if confirming shortly after advancing (within the 90s break window)
+  if (elapsedSinceSectionAdvanceMs >= 0 && elapsedSinceSectionAdvanceMs <= 90_000) {
+    const newDeadline = new Date(Date.now() + section.timeAllocated * 60 * 1000);
+    await prisma.activeSession.update({
+      where: { id: activeSession.id },
+      data: { sectionDeadline: newDeadline, lastActive: new Date() },
+    });
+    return {
+      deadline: newDeadline.toISOString(),
+      serverTime: new Date().toISOString(),
+    };
+  }
+
+  return {
+    deadline: activeSession.sectionDeadline.toISOString(),
+    serverTime: new Date().toISOString(),
+  };
+}
+
 export async function updateActiveAnswers(studentId: string, testSessionId: string, answers: SubmitAnswer[]) {
   const activeSession = await prisma.activeSession.findFirst({
     where: { studentId, testSessionId, isActive: true },
@@ -353,7 +438,13 @@ export async function updateActiveAnswers(studentId: string, testSessionId: stri
 
   const existingAnswers: SubmitAnswer[] = JSON.parse(activeSession.answers || '[]');
   const map = new Map(existingAnswers.map(a => [a.questionId, a]));
-  answers.forEach(a => map.set(a.questionId, a));
+  answers.forEach(a => {
+    if (a.selectedAnswer.trim() === '') {
+      map.delete(a.questionId);
+    } else {
+      map.set(a.questionId, a);
+    }
+  });
 
   await prisma.activeSession.update({
     where: { id: activeSession.id },

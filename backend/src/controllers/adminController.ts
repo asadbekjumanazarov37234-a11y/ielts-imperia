@@ -50,21 +50,28 @@ export async function handleCreateTest(req: AuthRequest, res: Response): Promise
         // numberOfExercises is auto-set to 50 by the frontend and does NOT
         // represent a hard limit — skip the pool-size check.
         const selectionMode = (s as unknown as { selectionMode?: string }).selectionMode || 'BY_EXERCISE';
-        if (selectionMode !== 'BY_QUESTION') {
-          const available = countAvailableExercises(s.subject, s.variantGroups);
-          if (s.numberOfExercises > available) {
-            res.status(400).json({
-              success: false,
-              message: `Only ${available} ${s.subject.toLowerCase()} exercises available in selected groups [${s.variantGroups.join(', ')}], requested ${s.numberOfExercises}`,
-            });
-            return;
-          }
+        const available = countAvailableExercises(s.subject, s.variantGroups);
+        if (available === 0) {
+          res.status(400).json({
+            success: false,
+            message: `No ${s.subject.toLowerCase()} exercises available in selected groups [${s.variantGroups.join(', ')}]`,
+          });
+          return;
+        }
+        if (selectionMode !== 'BY_QUESTION' && s.numberOfExercises > available) {
+          res.status(400).json({
+            success: false,
+            message: `Only ${available} ${s.subject.toLowerCase()} exercises available in selected groups [${s.variantGroups.join(', ')}], requested ${s.numberOfExercises}`,
+          });
+          return;
         }
       }
 
     }
 
     const test = await createTest(req.user!.userId, title, maxAttempts, sections as SectionConfig[]);
+    cache.invalidate(`tests:${req.user!.userId}`);
+    cache.invalidate(`dashboard:${req.user!.userId}`);
     res.status(201).json({ success: true, data: test });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to create test';

@@ -4,11 +4,24 @@ import { Exercise, SectionSubject, VARIANT_GROUPS, PracticeQuestion, ClientPract
 
 const DB_DIR = path.resolve(__dirname, '../../question_database');
 
+// In-memory caches to avoid synchronous disk I/O stalls under concurrent exam loads
+const exerciseGroupCache = new Map<string, Exercise[]>();
+const practiceGroupCache = new Map<string, PracticeQuestion[]>();
+
+export function clearQuestionCache(): void {
+  exerciseGroupCache.clear();
+  practiceGroupCache.clear();
+}
+
 /**
  * Load all exercises from a single variant group folder.
  */
 export function loadExercisesFromGroup(subject: string, group: string): Exercise[] {
   const subjectDir = subject.toLowerCase(); // "grammar" | "vocabulary"
+  const cacheKey = `${subjectDir}:${group}`;
+  const cached = exerciseGroupCache.get(cacheKey);
+  if (cached) return cached;
+
   const dir = path.join(DB_DIR, subjectDir, group);
 
   if (!fs.existsSync(dir)) return [];
@@ -26,6 +39,7 @@ export function loadExercisesFromGroup(subject: string, group: string): Exercise
     }
   }
 
+  exerciseGroupCache.set(cacheKey, exercises);
   return exercises;
 }
 
@@ -81,6 +95,10 @@ export function countAvailableExercises(subject: string, groups: string[]): numb
  */
 export function loadPracticeQuestionsFromGroup(subject: string, group: string): PracticeQuestion[] {
   const subjectDir = subject.toLowerCase(); // "grammar" | "vocabulary"
+  const cacheKey = `${subjectDir}:${group}`;
+  const cached = practiceGroupCache.get(cacheKey);
+  if (cached) return cached;
+
   const dir = path.join(DB_DIR, 'practice_tests', subjectDir, group);
 
   if (!fs.existsSync(dir)) return [];
@@ -98,6 +116,7 @@ export function loadPracticeQuestionsFromGroup(subject: string, group: string): 
     }
   }
 
+  practiceGroupCache.set(cacheKey, questions);
   return questions;
 }
 
@@ -236,6 +255,10 @@ export function buildClientExercises(exercises: Exercise[], allowedQuestions?: s
       }
 
       clientQuestions.push(clientQ);
+    }
+
+    if (clientQuestions.length === 0) {
+      continue;
     }
 
     const clientEx: {

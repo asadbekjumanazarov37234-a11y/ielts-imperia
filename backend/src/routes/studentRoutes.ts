@@ -4,6 +4,7 @@ import { requireRole } from '../middleware/roleMiddleware';
 import {
   handleJoinTest,
   handleAdvanceSection,
+  handleConfirmSection,
   handleSubmitTest,
   handleTabSwitch,
   handleGetActiveSession,
@@ -18,6 +19,7 @@ router.use(authenticate, requireRole('STUDENT'));
 router.get('/dashboard', handleGetStudentDashboard);
 router.post('/test/join', handleJoinTest);
 router.post('/test/advance', handleAdvanceSection);
+router.post('/test/confirm-section', handleConfirmSection);
 router.post('/test/:testSessionId/submit', handleSubmitTest);
 router.post('/test/save-answers', handleSubmitAnswers);
 router.post('/test/tab-switch', handleTabSwitch);

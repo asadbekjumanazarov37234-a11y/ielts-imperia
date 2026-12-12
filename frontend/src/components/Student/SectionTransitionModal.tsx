@@ -27,21 +27,37 @@ const GRAMMAR_TIPS = [
 
 export default function SectionTransitionModal({ section, sectionNumber, totalSections, onStart }: Props) {
   const [seconds, setSeconds] = useState(BREAK_SECONDS);
+  const [starting, setStarting] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const onStartRef = useRef(onStart);
+  onStartRef.current = onStart;
+  const startedRef = useRef(false);
+
+  const triggerStart = () => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    setStarting(true);
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    onStartRef.current();
+  };
 
   useEffect(() => {
     intervalRef.current = setInterval(() => {
-      setSeconds(prev => {
-        if (prev <= 1) {
-          clearInterval(intervalRef.current!);
-          onStart();
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSeconds(prev => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
-    return () => clearInterval(intervalRef.current!);
-  }, [onStart]);
+    return () => {
+      if (intervalRef.current) clearInterval(intervalRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (seconds === 0) {
+      triggerStart();
+    }
+  }, [seconds]);
 
   const isPractice = section.sectionType === 'PRACTICE_TEST';
   const isVocab = section.subject === 'VOCABULARY';
@@ -164,16 +180,20 @@ export default function SectionTransitionModal({ section, sectionNumber, totalSe
             </div>
 
             <button
-              onClick={() => { clearInterval(intervalRef.current!); onStart(); }}
-              className={`flex-1 py-4 rounded-2xl font-black text-white text-lg transition-all active:scale-95 shadow-lg ${btnClass}`}
+              type="button"
+              disabled={starting}
+              onClick={triggerStart}
+              className={`flex-1 py-4 rounded-2xl font-black text-white text-lg transition-all active:scale-95 shadow-lg disabled:opacity-60 ${btnClass}`}
             >
-              Boshlash →
+              {starting ? 'Yuklanmoqda...' : 'Boshlash →'}
             </button>
           </div>
 
           <button
-            onClick={() => { clearInterval(intervalRef.current!); onStart(); }}
-            className="w-full text-xs text-gray-400 dark:text-gray-600 hover:text-gray-600 dark:hover:text-gray-400 transition-colors py-1 font-semibold"
+            type="button"
+            disabled={starting}
+            onClick={triggerStart}
+            className="w-full text-xs text-gray-400 dark:text-gray-600 hover:text-gray-600 dark:hover:text-gray-400 transition-colors py-1 font-semibold disabled:opacity-50"
           >
             Skip the break
           </button>
